@@ -30,9 +30,6 @@ type ProxyRoute struct {
 	// MTLS overrides the global client certificate setting for this route:
 	// "" inherits Config.MTLS.Mode, "off" or "require" override it.
 	MTLS string `json:"mtls,omitempty"`
-	// MTLSAllowedClients, when non-empty, limits a route that requires mTLS
-	// to these client certificate IDs. Empty accepts any valid client.
-	MTLSAllowedClients []string `json:"mtls_allowed_clients,omitempty"`
 	Enabled     bool   `json:"enabled"`
 	CreatedAt   string `json:"created_at"`
 	UpdatedAt   string `json:"updated_at"`

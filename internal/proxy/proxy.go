@@ -112,7 +112,7 @@ func NewEngine(cfgMgr *config.Manager, logger *slog.Logger) *Engine {
 	cfgMgr.OnChange(func(cfg *config.Config) {
 		e.loadRoutes(cfg)
 		e.logger.Info("proxy routes reloaded", "count", len(cfg.Routes))
-		// Allow-lists, modes or routes may have changed.
+		// Modes or routes may have changed.
 		e.RecheckClients()
 	})
 
@@ -461,7 +461,7 @@ func (e *Engine) authorizeClient(r *http.Request, route *config.ProxyRoute) (mtl
 	return checkClientCert(ca, r.TLS.PeerCertificates[0], route)
 }
 
-// checkClientCert applies the authority and the route's allow-list.
+// checkClientCert applies the authority and the certificate's access list.
 func checkClientCert(ca ClientAuthority, cert *x509.Certificate, route *config.ProxyRoute) (mtls.Client, error) {
 	if ca == nil {
 		return mtls.Client{}, fmt.Errorf("client certificate authority not configured")
@@ -470,13 +470,8 @@ func checkClientCert(ca ClientAuthority, cert *x509.Certificate, route *config.P
 	if err != nil {
 		return mtls.Client{}, err
 	}
-	if len(route.MTLSAllowedClients) > 0 {
-		for _, a := range route.MTLSAllowedClients {
-			if a == id.ID {
-				return id, nil
-			}
-		}
-		return mtls.Client{}, fmt.Errorf("client %s (%s) is not on this route's allow-list", id.ID, id.Name)
+	if !id.Opens(route.ID) {
+		return mtls.Client{}, fmt.Errorf("certificate %s (%s) does not open this route", id.ID, id.Name)
 	}
 	return id, nil
 }
@@ -579,8 +574,8 @@ func (e *Engine) untrackLive(lc *liveClient) {
 
 // RecheckClients re-authorizes every live request admitted with a client
 // certificate and cuts those that no longer pass: revoked or expired
-// certificates, a rotated CA, a changed allow-list, or a removed or disabled
-// route. It runs on revocation, CA rotation, config changes and on a timer.
+// certificates, a rotated CA, changed certificate access, or a removed or
+// disabled route. It runs on revocation, CA rotation, config changes and on a timer.
 func (e *Engine) RecheckClients() {
 	e.mu.RLock()
 	ca := e.clientAuth

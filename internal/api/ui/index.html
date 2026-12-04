@@ -297,99 +297,121 @@
 
                     <div class="panel">
                         <div class="panel-header">
-                            <h3>Mutual TLS</h3>
-                            <span class="toolbar-meta" id="mtlsCoverageMeta">Off</span>
+                            <h3>Client Certificates</h3>
+                            <span class="toolbar-meta" id="mtlsCoverageMeta">No sites protected</span>
                         </div>
-                        <p class="help-text">With mutual TLS, visitors must present a client certificate issued here before ProxyGate forwards their request. Set the default for every route below, and override it per route in the route editor (Proxy Routes → Edit). Client certificates only work on routes served over HTTPS.</p>
+                        <p class="help-text">A client certificate works like a key for one device or person. You choose which sites each certificate opens. A site only asks for a certificate once you <strong>require</strong> one for it, here or in its route settings. Certificates only work on sites served over HTTPS.</p>
+                        <p id="mtlsWarnings" class="auth-warning hidden" role="note"></p>
                         <div class="form-row">
                             <div class="form-group">
-                                <label for="mtlsGlobalMode">Default for routes</label>
+                                <label for="mtlsGlobalMode">Default for sites</label>
                                 <select id="mtlsGlobalMode">
-                                    <option value="off">Off: routes decide individually</option>
-                                    <option value="require">Require a client certificate on every route</option>
+                                    <option value="off">Each site decides (recommended)</option>
+                                    <option value="require">Require a certificate on every site</option>
                                 </select>
-                                <span class="field-hint">Routes set to "Off" in their own settings stay public either way.</span>
+                                <span class="field-hint">Sites set to "Off" in their own settings stay public either way.</span>
                             </div>
                         </div>
-                        <p id="mtlsHttpOnlyWarning" class="auth-warning hidden" role="note"></p>
-                        <button class="btn btn-primary" id="saveMtlsConfigBtn" type="button">Save Default</button>
+                        <button class="btn btn-secondary" id="saveMtlsConfigBtn" type="button">Save Default</button>
                     </div>
 
                     <div class="panel">
                         <div class="panel-header">
-                            <h3>Client Certificate Authority</h3>
-                            <div class="btn-group">
-                                <a class="btn btn-secondary btn-sm hidden" id="downloadCaBtn" href="/api/mtls/ca.crt" download="proxygate-client-ca.crt">Download CA</a>
-                                <button class="btn btn-danger btn-sm hidden" id="rotateCaBtn" type="button">Rotate CA</button>
-                            </div>
-                        </div>
-                        <div id="mtlsCaInfo"></div>
-                    </div>
-
-                    <div class="panel">
-                        <div class="panel-header">
-                            <h3>Issue Client Certificate</h3>
+                            <h3>Issue a Certificate</h3>
                         </div>
                         <form id="issueClientForm" autocomplete="off">
                             <div class="form-row">
                                 <div class="form-group">
-                                    <label for="clientName">Name</label>
-                                    <input type="text" id="clientName" placeholder="alice-laptop" maxlength="64" required>
-                                    <span class="field-hint">Who or what will use it (up to 64 printable characters). Sent to your backend in the <code>X-Client-Cert-Cn</code> header.</span>
+                                    <label for="clientName">Who is it for?</label>
+                                    <input type="text" id="clientName" placeholder="alice-iphone" maxlength="64" required>
+                                    <span class="field-hint">A device or person, up to 64 characters. Your backend receives it in the <code>X-Client-Cert-Cn</code> header.</span>
                                 </div>
                                 <div class="form-group">
                                     <label for="clientValidity">Valid for (days)</label>
                                     <input type="number" id="clientValidity" value="365" min="1" max="1825" required>
                                 </div>
-                                <div class="form-group">
-                                    <label for="clientPassword">Bundle password (optional)</label>
-                                    <input type="text" id="clientPassword" placeholder="generated if empty" minlength="12" maxlength="128" autocomplete="off">
-                                    <span class="field-hint">At least 12 characters if you choose one.</span>
+                            </div>
+                            <fieldset class="form-group site-picker">
+                                <legend>Which sites can it open?</legend>
+                                <div class="site-picker-mode" role="radiogroup">
+                                    <label class="checkbox-label"><input type="radio" name="issueScope" value="some" checked> <span>Only the sites I tick</span></label>
+                                    <label class="checkbox-label"><input type="radio" name="issueScope" value="all"> <span>Every protected site, including ones protected later</span></label>
                                 </div>
-                            </div>
-                            <div class="form-group">
-                                <label class="checkbox-label">
-                                    <input type="checkbox" id="clientLegacy">
-                                    <span>Older-device format (3DES)</span>
-                                </label>
-                                <span class="field-hint">Use this when an older macOS, Windows or Android device rejects the .p12 file or says the password is wrong.</span>
-                            </div>
+                                <div class="site-list" id="issueSites"></div>
+                            </fieldset>
+                            <details class="advanced">
+                                <summary>Advanced: password and file format</summary>
+                                <div class="form-row">
+                                    <div class="form-group">
+                                        <label for="clientPassword">File password</label>
+                                        <input type="text" id="clientPassword" placeholder="generated if empty" minlength="12" maxlength="128" autocomplete="off">
+                                        <span class="field-hint">At least 12 characters if you choose one.</span>
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="clientEncryption">.p12 encryption</label>
+                                        <select id="clientEncryption">
+                                            <option value="compatible">Compatible: works on every device (recommended)</option>
+                                            <option value="modern">Modern AES: only newer devices accept it</option>
+                                        </select>
+                                    </div>
+                                </div>
+                            </details>
                             <p id="issueClientError" class="form-error hidden" role="alert"></p>
                             <button class="btn btn-primary" type="submit" id="issueClientBtn">Issue Certificate</button>
                         </form>
+                    </div>
 
-                        <div id="issuedClientBox" class="success-box issued-box hidden">
-                            <p><strong id="issuedClientTitle"></strong></p>
-                            <p class="help-text">Download the files now. ProxyGate does not keep the private key: these downloads are cleared when you press Done, open another page or sign out.</p>
-                            <div class="code-block">
-                                <div class="code-line">
-                                    <span class="code-key">Password</span>
-                                    <code id="issuedClientPassword"></code>
-                                    <button class="btn btn-secondary btn-sm copy-btn" type="button" data-copy-target="issuedClientPassword">Copy</button>
-                                </div>
-                            </div>
-                            <div class="btn-group">
-                                <button class="btn btn-primary btn-sm" type="button" data-action="download-issued" data-kind="p12">Download .p12 (browsers, phones)</button>
-                                <button class="btn btn-secondary btn-sm" type="button" data-action="download-issued" data-kind="cert">Certificate (.crt)</button>
-                                <button class="btn btn-secondary btn-sm" type="button" data-action="download-issued" data-kind="key">Private key (.key)</button>
-                                <button class="btn btn-secondary btn-sm" type="button" data-action="dismiss-issued">Done</button>
-                            </div>
-                            <details class="install-help">
-                                <summary>How to install it</summary>
-                                <ul>
-                                    <li><strong>macOS / iOS:</strong> open the .p12 and enter the password; it goes into Keychain. Safari and Chrome then offer it when a site asks.</li>
-                                    <li><strong>Windows:</strong> double-click the .p12 and follow the import wizard (Current User). Edge and Chrome use it.</li>
-                                    <li><strong>Firefox:</strong> Settings → Privacy &amp; Security → Certificates → View Certificates → Your Certificates → Import.</li>
-                                    <li><strong>Android:</strong> Settings → Security → Encryption &amp; credentials → Install a certificate → VPN &amp; app user certificate.</li>
-                                    <li><strong>curl:</strong> <code>curl --cert client.crt --key client.key https://your.domain/</code></li>
-                                </ul>
-                            </details>
+                    <div class="panel next-steps hidden" id="nextSteps" aria-live="polite">
+                        <div class="panel-header">
+                            <h3 id="nextStepsTitle">Next steps</h3>
+                            <button class="btn btn-secondary btn-sm" type="button" data-action="dismiss-issued">Done</button>
                         </div>
+                        <p class="auth-warning">The private key exists only on this page. Download it now: it is cleared when you press Done, open another page or sign out.</p>
+
+                        <ol class="steps">
+                            <li>
+                                <h4>Download</h4>
+                                <div class="btn-group download-buttons">
+                                    <button class="btn btn-primary btn-sm" type="button" data-action="download-issued" data-kind="mobileconfig" id="dlAppleBtn">Mac, iPhone, iPad (.mobileconfig)</button>
+                                    <button class="btn btn-secondary btn-sm" type="button" data-action="download-issued" data-kind="p12" id="dlP12Btn">Windows, Android, Firefox (.p12)</button>
+                                    <button class="btn btn-secondary btn-sm" type="button" data-action="download-issued" data-kind="pem">curl and scripts (.crt + .key)</button>
+                                </div>
+                                <div class="code-block">
+                                    <div class="code-line">
+                                        <span class="code-key">Password</span>
+                                        <code id="issuedClientPassword" class="password-value"></code>
+                                        <button class="btn btn-secondary btn-sm copy-btn" type="button" data-copy-target="issuedClientPassword">Copy</button>
+                                    </div>
+                                </div>
+                                <span class="field-hint">You will be asked for this password when installing the file. It has no spaces or dashes.</span>
+                            </li>
+                            <li>
+                                <h4>Install it on the device</h4>
+                                <div class="segmented platform-tabs" id="platformTabs" role="tablist">
+                                    <button type="button" class="seg-btn" data-platform="mac">Mac</button>
+                                    <button type="button" class="seg-btn" data-platform="ios">iPhone / iPad</button>
+                                    <button type="button" class="seg-btn" data-platform="windows">Windows</button>
+                                    <button type="button" class="seg-btn" data-platform="android">Android</button>
+                                    <button type="button" class="seg-btn" data-platform="firefox">Firefox</button>
+                                    <button type="button" class="seg-btn" data-platform="curl">curl</button>
+                                </div>
+                                <div class="platform-help" id="platformHelp"></div>
+                            </li>
+                            <li>
+                                <h4>Make sure the sites ask for it</h4>
+                                <div id="nextStepsProtect"></div>
+                            </li>
+                            <li>
+                                <h4>Test it</h4>
+                                <div id="nextStepsTest"></div>
+                                <span class="field-hint">Your browser asks which certificate to use; pick this one. No prompt? Quit the browser completely and reopen it: browsers remember a cancelled choice until they restart.</span>
+                            </li>
+                        </ol>
                     </div>
 
                     <div class="panel">
                         <div class="panel-header">
-                            <h3>Issued Client Certificates</h3>
+                            <h3>Certificates</h3>
                             <div class="segmented" id="clientFilterGroup" role="group" aria-label="Filter client certificates">
                                 <button type="button" class="seg-btn active" data-client-filter="active">Active</button>
                                 <button type="button" class="seg-btn" data-client-filter="all">All</button>
@@ -400,7 +422,7 @@
                                 <thead>
                                     <tr>
                                         <th>Name</th>
-                                        <th>Fingerprint (SHA-256)</th>
+                                        <th>Opens</th>
                                         <th>Expires</th>
                                         <th>State</th>
                                         <th class="col-right">Actions</th>
@@ -409,6 +431,17 @@
                                 <tbody></tbody>
                             </table>
                         </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <h3>Certificate Authority</h3>
+                            <div class="btn-group">
+                                <a class="btn btn-secondary btn-sm hidden" id="downloadCaBtn" href="/api/mtls/ca.crt" download="proxygate-client-ca.crt">Download CA</a>
+                                <button class="btn btn-danger btn-sm hidden" id="rotateCaBtn" type="button">Rotate CA</button>
+                            </div>
+                        </div>
+                        <div id="mtlsCaInfo"></div>
                     </div>
                 </section>
 
@@ -686,16 +719,41 @@
                         </select>
                         <span class="field-hint" id="routeMTLSHint"></span>
                     </div>
-                    <fieldset class="form-group client-allow hidden" id="routeMTLSClientsGroup">
-                        <legend>Allowed client certificates</legend>
-                        <span class="field-hint">Leave all unticked to accept any active certificate issued by ProxyGate.</span>
-                        <div class="client-allow-list" id="routeMTLSClients"></div>
-                    </fieldset>
+                    <div class="form-group route-access hidden" id="routeMTLSAccess" aria-live="polite"></div>
                     <p id="routeFormError" class="form-error hidden" role="alert"></p>
                 </div>
                 <div class="modal-footer">
                     <button class="btn btn-secondary" type="button" data-close-modal="addRouteModal">Cancel</button>
                     <button class="btn btn-primary" type="submit" id="saveRouteBtn">Save Route</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Edit certificate access -->
+    <div class="modal hidden" id="accessModal" role="dialog" aria-modal="true" aria-labelledby="accessModalTitle">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3 id="accessModalTitle">Sites this certificate opens</h3>
+                <button class="modal-close" type="button" data-close-modal="accessModal" aria-label="Close modal">&times;</button>
+            </div>
+            <form id="accessForm">
+                <div class="modal-body">
+                    <input type="hidden" id="accessClientId">
+                    <fieldset class="form-group site-picker">
+                        <legend>Which sites can it open?</legend>
+                        <div class="site-picker-mode" role="radiogroup">
+                            <label class="checkbox-label"><input type="radio" name="accessScope" value="some" checked> <span>Only the sites I tick</span></label>
+                            <label class="checkbox-label"><input type="radio" name="accessScope" value="all"> <span>Every protected site, including ones protected later</span></label>
+                        </div>
+                        <div class="site-list" id="accessSites"></div>
+                    </fieldset>
+                    <p class="help-text">Takes effect at once. Open connections from this certificate to sites it no longer opens are closed.</p>
+                    <p id="accessFormError" class="form-error hidden" role="alert"></p>
+                </div>
+                <div class="modal-footer">
+                    <button class="btn btn-secondary" type="button" data-close-modal="accessModal">Cancel</button>
+                    <button class="btn btn-primary" type="submit" id="saveAccessBtn">Save</button>
                 </div>
             </form>
         </div>

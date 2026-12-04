@@ -239,7 +239,7 @@ func TestMTLS_RouteLevelEnforcement(t *testing.T) {
 			tlsRoute("open", "open.test", "", cf, kf, bport, ""),
 		}
 	})
-	good, _ := h.ca.Issue("alice", 0)
+	good, _ := h.ca.Issue("alice", 0, mtls.Access{All: true})
 	goodPair := tlsPair(t, good)
 
 	code, body, asked := h.get("secure.test", "/", nil, nil)
@@ -276,7 +276,7 @@ func TestMTLS_ForgedIdentityHeadersStripped(t *testing.T) {
 			tlsRoute("open", "open.test", "", cf, kf, bport, ""),
 		}
 	})
-	alice, _ := h.ca.Issue("alice", 0)
+	alice, _ := h.ca.Issue("alice", 0, mtls.Access{All: true})
 	pair := tlsPair(t, alice)
 	forged := map[string]string{
 		"X-Client-Cert-Cn":    "root",
@@ -312,7 +312,7 @@ func TestMTLS_SNIHostMismatchIsMisdirected(t *testing.T) {
 			tlsRoute("open", "open.test", "", cf, kf, bport, ""),
 		}
 	})
-	bob, _ := h.ca.Issue("bob", 0)
+	bob, _ := h.ca.Issue("bob", 0, mtls.Access{All: true})
 	bobPair := tlsPair(t, bob)
 	var asked atomic.Bool
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: h.clientConfig("open.test", &bobPair, &asked), DisableKeepAlives: true}}
@@ -335,7 +335,7 @@ func TestMTLS_HTTP2OnMTLSDomain(t *testing.T) {
 	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
 		return []config.ProxyRoute{tlsRoute("secure", "secure.test", "", cf, kf, bport, config.MTLSRequire)}
 	})
-	alice, _ := h.ca.Issue("alice", 0)
+	alice, _ := h.ca.Issue("alice", 0, mtls.Access{All: true})
 	pair := tlsPair(t, alice)
 	tc := h.clientConfig("secure.test", &pair, nil)
 	tc.NextProtos = []string{"h2", "http/1.1"}
@@ -354,7 +354,7 @@ func TestMTLS_CertificateFromOtherCARejectedAtHandshake(t *testing.T) {
 		return []config.ProxyRoute{tlsRoute("secure", "secure.test", "", cf, kf, bport, config.MTLSRequire)}
 	})
 	other, _ := mtls.New(filepath.Join(t.TempDir(), "other"))
-	foreign, _ := other.Issue("mallory", 0)
+	foreign, _ := other.Issue("mallory", 0, mtls.Access{All: true})
 	pair := tlsPair(t, foreign)
 	conn, err := tls.Dial("tcp", "127.0.0.1:"+strconv.Itoa(h.httpsPort), h.clientConfig("secure.test", &pair, nil))
 	if err == nil {
@@ -372,16 +372,16 @@ func TestMTLS_CertificateFromOtherCARejectedAtHandshake(t *testing.T) {
 	}
 }
 
-func TestMTLS_PathPrefixAndAllowList(t *testing.T) {
+func TestMTLS_PathPrefixAndPerCertificateAccess(t *testing.T) {
 	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
 		return []config.ProxyRoute{
 			tlsRoute("site", "secure.test", "", cf, kf, bport, ""),
 			tlsRoute("admin", "secure.test", "/admin", cf, kf, bport, config.MTLSRequire),
 		}
 	})
-	alice, _ := h.ca.Issue("alice", 0)
-	bob, _ := h.ca.Issue("bob", 0)
-	alicePair, bobPair := tlsPair(t, alice), tlsPair(t, bob)
+	admin, _ := h.ca.Issue("admin-laptop", 0, mtls.Access{Routes: []string{"admin"}})
+	other, _ := h.ca.Issue("other-site-only", 0, mtls.Access{Routes: []string{"site"}})
+	adminPair, otherPair := tlsPair(t, admin), tlsPair(t, other)
 
 	if code, _, _ := h.get("secure.test", "/", nil, nil); code != http.StatusOK {
 		t.Errorf("public path: %d", code)
@@ -389,21 +389,42 @@ func TestMTLS_PathPrefixAndAllowList(t *testing.T) {
 	if code, _, _ := h.get("secure.test", "/admin/x", nil, nil); code != http.StatusForbidden {
 		t.Errorf("admin without cert: %d", code)
 	}
-	if code, _, _ := h.get("secure.test", "/admin/x", &bobPair, nil); code != http.StatusOK {
-		t.Errorf("admin with any valid cert: %d", code)
+	if code, _, _ := h.get("secure.test", "/admin/x", &adminPair, nil); code != http.StatusOK {
+		t.Errorf("certificate granted /admin: %d", code)
 	}
-
-	if _, err := h.mgr.ModifyRoute("admin", func(r *config.ProxyRoute) error {
-		r.MTLSAllowedClients = []string{alice.Client.ID}
-		return nil
-	}); err != nil {
+	// A valid certificate from the same CA that was not granted this route.
+	if code, _, _ := h.get("secure.test", "/admin/x", &otherPair, nil); code != http.StatusForbidden {
+		t.Errorf("certificate not granted /admin: %d", code)
+	}
+	// Granting it takes effect on the next request.
+	if _, err := h.ca.SetAccess(other.Client.ID, mtls.Access{Routes: []string{"site", "admin"}}); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, _ := h.get("secure.test", "/admin/x", &bobPair, nil); code != http.StatusForbidden {
-		t.Errorf("bob not on allow list: %d", code)
+	if code, _, _ := h.get("secure.test", "/admin/x", &otherPair, nil); code != http.StatusOK {
+		t.Errorf("after granting /admin: %d", code)
 	}
-	if code, body, _ := h.get("secure.test", "/admin/x", &alicePair, nil); code != http.StatusOK {
-		t.Errorf("alice on allow list: %d %s", code, body)
+}
+
+func TestMTLS_OneCertificateDoesNotOpenOtherDomains(t *testing.T) {
+	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
+		return []config.ProxyRoute{
+			tlsRoute("secure", "secure.test", "", cf, kf, bport, config.MTLSRequire),
+			tlsRoute("open", "open.test", "", cf, kf, bport, config.MTLSRequire),
+		}
+	})
+	onlySecure, _ := h.ca.Issue("only-secure", 0, mtls.Access{Routes: []string{"secure"}})
+	everywhere, _ := h.ca.Issue("everywhere", 0, mtls.Access{All: true})
+	p1, p2 := tlsPair(t, onlySecure), tlsPair(t, everywhere)
+	if code, _, _ := h.get("secure.test", "/", &p1, nil); code != http.StatusOK {
+		t.Errorf("own site: %d", code)
+	}
+	if code, _, _ := h.get("open.test", "/", &p1, nil); code != http.StatusForbidden {
+		t.Errorf("certificate for secure.test opened open.test: %d", code)
+	}
+	for _, host := range []string{"secure.test", "open.test"} {
+		if code, _, _ := h.get(host, "/", &p2, nil); code != http.StatusOK {
+			t.Errorf("all-sites certificate on %s: %d", host, code)
+		}
 	}
 }
 
@@ -490,8 +511,8 @@ func TestMTLS_RevocationClosesLiveConnections(t *testing.T) {
 	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
 		return []config.ProxyRoute{tlsRoute("secure", "secure.test", "", cf, kf, bport, config.MTLSRequire)}
 	})
-	alice, _ := h.ca.Issue("alice", 0)
-	bob, _ := h.ca.Issue("bob", 0)
+	alice, _ := h.ca.Issue("alice", 0, mtls.Access{All: true})
+	bob, _ := h.ca.Issue("bob", 0, mtls.Access{All: true})
 	alicePair, bobPair := tlsPair(t, alice), tlsPair(t, bob)
 
 	aConn, aBr := h.dialUpgrade(&alicePair, "/ws")
@@ -521,7 +542,7 @@ func TestMTLS_RevocationCutsStreamingResponse(t *testing.T) {
 	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
 		return []config.ProxyRoute{tlsRoute("secure", "secure.test", "", cf, kf, bport, config.MTLSRequire)}
 	})
-	alice, _ := h.ca.Issue("alice", 0)
+	alice, _ := h.ca.Issue("alice", 0, mtls.Access{All: true})
 	pair := tlsPair(t, alice)
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: h.clientConfig("secure.test", &pair, nil)}}
 	req, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+strconv.Itoa(h.httpsPort)+"/stream", nil)
@@ -554,22 +575,18 @@ func TestMTLS_RevocationCutsStreamingResponse(t *testing.T) {
 	}
 }
 
-func TestMTLS_AllowListChangeClosesLiveConnection(t *testing.T) {
+func TestMTLS_AccessChangeClosesLiveConnection(t *testing.T) {
 	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
 		return []config.ProxyRoute{tlsRoute("secure", "secure.test", "", cf, kf, bport, config.MTLSRequire)}
 	})
-	alice, _ := h.ca.Issue("alice", 0)
-	bob, _ := h.ca.Issue("bob", 0)
+	bob, _ := h.ca.Issue("bob", 0, mtls.Access{All: true})
 	bobPair := tlsPair(t, bob)
 	conn, br := h.dialUpgrade(&bobPair, "/ws")
 	defer conn.Close()
-	if _, err := h.mgr.ModifyRoute("secure", func(r *config.ProxyRoute) error {
-		r.MTLSAllowedClients = []string{alice.Client.ID}
-		return nil
-	}); err != nil {
+	if _, err := h.ca.SetAccess(bob.Client.ID, mtls.Access{Routes: []string{"some-other-route"}}); err != nil {
 		t.Fatal(err)
 	}
-	expectClosed(t, "connection of a client removed from the allow-list", conn, br)
+	expectClosed(t, "connection of a certificate that lost access to the route", conn, br)
 }
 
 func TestMTLS_GlobalDefaultAndOverride(t *testing.T) {

@@ -126,13 +126,19 @@ With GoDaddy configured, the entire certificate flow is automated:
 
 ### 5. Client Certificates (mTLS)
 
-1. Open **Client Certs**, enter a name (e.g. `alice-laptop`) and click **Issue Certificate**
-2. Download the `.p12` and note the password shown; ProxyGate does not keep the private key
-3. Import the `.p12` on the device (open it on macOS/iOS/Windows; Firefox and Android import it from their certificate settings)
-4. Require certificates for every route with **Default for routes → Require**, or for one route in **Proxy Routes → Edit → Client certificate (mTLS) → Required**, optionally ticking which certificates are allowed
-5. Revoke a certificate from the same page; it stops working at once, including connections that are already open
+A client certificate works like a key for one device or person, and **each certificate opens only the sites you choose** (or, if you say so, every protected site). A site asks for a certificate only once it is set to require one.
 
-Allow-lists name individual certificates. After you revoke and reissue a certificate, or rotate the CA, tick the new certificate on each route that limits its clients; the Client Certs page lists routes whose allow-list no longer matches a usable certificate.
+1. Open **Client Certs**, enter who it is for (e.g. `alice-iphone`), tick the sites it may open and click **Issue Certificate**
+2. Follow **Next steps** on the same page:
+   - **Download.** On a Mac, iPhone or iPad use the `.mobileconfig` profile: one file that installs the certificate together with the ProxyGate CA, so the system treats the certificate as valid and Safari and Chrome offer it. Elsewhere use the `.p12`, or `.crt` + `.key` for curl. ProxyGate does not keep the private key.
+   - **Install.** There are instructions for each platform. The installer asks for the password shown (letters and digits only).
+   - **Protect.** Any chosen site that does not ask for certificates yet has a **Require a certificate here** button.
+   - **Test.** There is a link to each site; the browser asks which certificate to use.
+3. Change what a certificate opens with **Edit sites**, and revoke it from the same list. Both take effect at once, including connections that are already open.
+
+The route editor shows which certificates open that site and offers **Issue a certificate for this site**.
+
+The ProxyGate CA is restricted: it can only sign client certificates and is name-constrained so it cannot vouch for any website. That is why the profile can safely install it as trusted. A CA created by an earlier version is not restricted; the Client Certs page says so and suggests rotating it.
 
 Routes must be served over HTTPS for client certificates to work; a route that requires one without TLS refuses every request. See the [security guide](https://gcis.github.io/proxygate/security.html#mtls).
 
@@ -179,7 +185,6 @@ Routes must be served over HTTPS for client certificates to work; a route that r
       "cert_file": "./certs/app.example.com.crt",
       "key_file": "./certs/app.example.com.key",
       "mtls": "require",
-      "mtls_allowed_clients": ["client_3652acbc42f47867"],
       "enabled": true
     }
   ],
@@ -200,7 +205,7 @@ Routes must be served over HTTPS for client certificates to work; a route that r
 }
 ```
 
-`mtls.mode` is `"off"` or `"require"`. On a route, leave `mtls` out (or set `"inherit"`) to use that default, or set `"off"` or `"require"`. An unrecognised value is treated as `"require"` and logged at startup, so a typo never leaves a route public.
+Which certificates open which routes is stored with the certificates in `data/mtls/clients.json`, not in this file. `mtls.mode` is `"off"` or `"require"`. On a route, leave `mtls` out (or set `"inherit"`) to use that default, or set `"off"` or `"require"`. An unrecognised value is treated as `"require"` and logged at startup, so a typo never leaves a route public.
 
 ## Configuration Encryption
 
@@ -329,6 +334,7 @@ All endpoints are prefixed with `/api` and, except the public `/api/auth/*` ones
 | GET | `/api/mtls` | mTLS default, client CA and issued client certificates |
 | PUT | `/api/mtls/config` | Set the mTLS default for routes (`off` / `require`) |
 | POST | `/api/mtls/clients` | Issue a client certificate (returns `.p12` + PEM once) |
+| PUT | `/api/mtls/clients/{id}/access` | Change which sites a client certificate opens |
 | POST | `/api/mtls/clients/{id}/revoke` | Revoke a client certificate |
 | POST | `/api/mtls/ca` | Create the client CA now |
 | GET | `/api/mtls/ca.crt` | Download the client CA certificate |

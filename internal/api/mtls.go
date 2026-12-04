@@ -82,41 +82,43 @@ func (s *Server) mtlsClientViews() []mtlsClientView {
 	return out
 }
 
-// mtlsCoverage lists, for the given global mode, which enabled routes
-// require a client certificate and which of those cannot be reached because
-// they are not served over HTTPS.
-// staleAllowLists lists routes whose allow-list names certificates that are
-// revoked, expired or unknown (e.g. after a CA rotation). Those entries no
-// longer admit anyone; a list made only of them locks the route.
-func (s *Server) staleAllowLists(cfg *config.Config) []map[string]interface{} {
+// mtlsRouteView describes a route for the certificate pages: whether it
+// requires a client certificate and which active certificates open it.
+type mtlsRouteView struct {
+	ID        string   `json:"id"`
+	Label     string   `json:"label"`
+	URL       string   `json:"url"`
+	TLS       bool     `json:"tls"`
+	Protected bool     `json:"protected"`
+	OpenedBy  []string `json:"opened_by"`
+}
+
+// mtlsRoutes lists every enabled route with its certificate coverage.
+func (s *Server) mtlsRoutes(cfg *config.Config) []mtlsRouteView {
 	now := time.Now()
-	out := []map[string]interface{}{}
+	clients := s.mtls.Clients()
+	out := []mtlsRouteView{}
 	for _, r := range cfg.Routes {
-		if len(r.MTLSAllowedClients) == 0 {
+		if !r.Enabled {
 			continue
 		}
-		var stale []string
-		usable := 0
-		for _, id := range r.MTLSAllowedClients {
-			c, ok := s.mtls.Client(id)
-			if !ok || c.Revoked || c.Expired(now) {
-				stale = append(stale, id)
-			} else {
-				usable++
+		v := mtlsRouteView{
+			ID: r.ID, Label: r.Domain + r.PathPrefix, URL: "https://" + r.Domain + r.PathPrefix,
+			TLS: r.TLSEnabled, Protected: r.MTLSRequired(cfg.MTLS), OpenedBy: []string{},
+		}
+		for _, c := range clients {
+			if !c.Revoked && !c.Expired(now) && c.Opens(r.ID) {
+				v.OpenedBy = append(v.OpenedBy, c.ID)
 			}
 		}
-		if len(stale) > 0 {
-			out = append(out, map[string]interface{}{
-				"route_id": r.ID,
-				"route":    r.Domain + r.PathPrefix,
-				"stale":    stale,
-				"locked":   usable == 0,
-			})
-		}
+		out = append(out, v)
 	}
 	return out
 }
 
+// mtlsCoverage lists, for the given global mode, which enabled routes
+// require a client certificate and which of those cannot be reached because
+// they are not served over HTTPS.
 func mtlsCoverage(cfg *config.Config) (protected, httpOnly []string) {
 	for _, r := range cfg.Routes {
 		if !r.Enabled || !r.MTLSRequired(cfg.MTLS) {
@@ -139,12 +141,12 @@ func (s *Server) handleMTLSStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	protected, httpOnly := mtlsCoverage(cfg)
 	resp := map[string]interface{}{
-		"mode":              mode,
-		"ca":                s.mtls.CAInfo(),
-		"clients":           s.mtlsClientViews(),
-		"protected_routes":  nonNil(protected),
-		"http_only_routes":  nonNil(httpOnly),
-		"stale_allow_lists": s.staleAllowLists(cfg),
+		"mode":             mode,
+		"ca":               s.mtls.CAInfo(),
+		"clients":          s.mtlsClientViews(),
+		"protected_routes": nonNil(protected),
+		"http_only_routes": nonNil(httpOnly),
+		"routes":           s.mtlsRoutes(cfg),
 	}
 	if err := s.mtls.LoadError(); err != nil {
 		resp["error"] = err.Error()
@@ -229,10 +231,12 @@ func (s *Server) handleDownloadMTLSCA(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleIssueMTLSClient(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name         string `json:"name"`
-		ValidityDays int    `json:"validity_days"`
-		Password     string `json:"password"`
-		Legacy       bool   `json:"legacy"`
+		Name         string   `json:"name"`
+		ValidityDays int      `json:"validity_days"`
+		Password     string   `json:"password"`
+		Encryption   string   `json:"encryption"` // "compatible" (default) or "modern"
+		AllRoutes    bool     `json:"all_routes"`
+		Routes       []string `json:"routes"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		jsonError(w, http.StatusBadRequest, "invalid request body")
@@ -245,6 +249,19 @@ func (s *Server) handleIssueMTLSClient(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.Password) > 128 {
 		jsonError(w, http.StatusBadRequest, "password is too long")
+		return
+	}
+	modern := false
+	switch strings.ToLower(strings.TrimSpace(req.Encryption)) {
+	case "", "compatible":
+	case "modern":
+		modern = true
+	default:
+		jsonError(w, http.StatusBadRequest, `encryption must be "compatible" or "modern"`)
+		return
+	}
+	if err := s.checkRouteIDs(req.Routes); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if req.Password != "" && len([]rune(req.Password)) < minP12Password {
@@ -267,16 +284,29 @@ func (s *Server) handleIssueMTLSClient(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	iss, err := s.mtls.Issue(req.Name, time.Duration(req.ValidityDays)*24*time.Hour)
+	iss, err := s.mtls.Issue(req.Name, time.Duration(req.ValidityDays)*24*time.Hour,
+		mtls.Access{All: req.AllRoutes, Routes: req.Routes})
 	if err != nil {
 		writeMTLSError(w, err)
 		return
 	}
-	p12, err := s.mtls.PKCS12(iss, password, req.Legacy)
+	p12, err := s.mtls.PKCS12(iss, password, modern)
+	var profile []byte
+	if err == nil {
+		// Apple key stores accept the compatible encoding; use it inside the
+		// profile whatever was chosen for the standalone .p12.
+		appleP12 := p12
+		if modern {
+			appleP12, err = s.mtls.PKCS12(iss, password, false)
+		}
+		if err == nil {
+			profile, err = s.mtls.AppleProfile(iss, appleP12)
+		}
+	}
 	if err != nil {
 		// The certificate is registered but unusable without its key: revoke it.
 		_, _ = s.mtls.Revoke(iss.Client.ID)
-		jsonError(w, http.StatusInternalServerError, "building .p12 bundle: "+err.Error())
+		jsonError(w, http.StatusInternalServerError, "building certificate bundle: "+err.Error())
 		return
 	}
 
@@ -286,13 +316,51 @@ func (s *Server) handleIssueMTLSClient(w http.ResponseWriter, r *http.Request) {
 	// The private key exists only in this response.
 	w.Header().Set("Cache-Control", "no-store")
 	jsonResponse(w, http.StatusCreated, map[string]interface{}{
-		"client":   mtlsClientView{Client: iss.Client, State: "active"},
-		"password": password,
-		"p12":      base64.StdEncoding.EncodeToString(p12),
-		"cert_pem": string(iss.CertPEM),
-		"key_pem":  string(iss.KeyPEM),
-		"ca_pem":   string(s.mtls.CAPEM()),
+		"client":       mtlsClientView{Client: iss.Client, State: "active"},
+		"password":     password,
+		"p12":          base64.StdEncoding.EncodeToString(p12),
+		"mobileconfig": base64.StdEncoding.EncodeToString(profile),
+		"cert_pem":     string(iss.CertPEM),
+		"key_pem":      string(iss.KeyPEM),
+		"ca_pem":       string(s.mtls.CAPEM()),
 	})
+}
+
+// checkRouteIDs verifies that every ID names an existing route.
+func (s *Server) checkRouteIDs(ids []string) error {
+	known := map[string]bool{}
+	for _, r := range s.configMgr.Get().Routes {
+		known[r.ID] = true
+	}
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" && !known[id] {
+			return fmt.Errorf("unknown route %q", id)
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleUpdateMTLSClientAccess(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AllRoutes bool     `json:"all_routes"`
+		Routes    []string `json:"routes"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		jsonError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := s.checkRouteIDs(req.Routes); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	c, err := s.mtls.SetAccess(r.PathValue("id"), mtls.Access{All: req.AllRoutes, Routes: req.Routes})
+	if err != nil {
+		writeMTLSError(w, err)
+		return
+	}
+	s.logger.Info("client certificate access changed", "id", c.ID, "name", c.Name, "all_routes", c.AllRoutes, "routes", c.Routes)
+	s.wsHub.Broadcast(WSMessage{Type: "mtls_changed", Payload: map[string]string{"event": "client_access_changed", "id": c.ID}})
+	jsonResponse(w, http.StatusOK, map[string]interface{}{"status": "updated", "client": c})
 }
 
 func (s *Server) handleRevokeMTLSClient(w http.ResponseWriter, r *http.Request) {
@@ -320,15 +388,13 @@ func writeMTLSError(w http.ResponseWriter, err error) {
 	}
 }
 
-// generatePassword returns a readable random password (about 80 bits) in
-// groups of four, avoiding look-alike characters.
+// generatePassword returns a random password of 20 letters and digits
+// (about 115 bits), without look-alike characters or separators: dashes
+// were often read as formatting and left out when typing.
 func generatePassword() (string, error) {
 	const alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
 	var b strings.Builder
-	for i := 0; i < 16; i++ {
-		if i > 0 && i%4 == 0 {
-			b.WriteByte('-')
-		}
+	for i := 0; i < 20; i++ {
 		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
 		if err != nil {
 			return "", err

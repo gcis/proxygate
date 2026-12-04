@@ -6,8 +6,11 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,7 +45,7 @@ func TestNew_EmptyDirHasNoCA(t *testing.T) {
 
 func TestIssue_CreatesCAAndAuthorizes(t *testing.T) {
 	m, dir := newManager(t)
-	iss, err := m.Issue("laptop", 30*24*time.Hour)
+	iss, err := m.Issue("laptop", 30*24*time.Hour, Access{All: true})
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
@@ -85,11 +88,11 @@ func TestIssue_Validation(t *testing.T) {
 		{string(make([]byte, 65)), time.Hour},
 		{"ok", MaxClientValidity + time.Hour},
 	} {
-		if _, err := m.Issue(tc.name, tc.validity); !errors.As(err, new(InvalidError)) {
+		if _, err := m.Issue(tc.name, tc.validity, Access{All: true}); !errors.As(err, new(InvalidError)) {
 			t.Errorf("Issue(%q, %v) = %v, want InvalidError", tc.name, tc.validity, err)
 		}
 	}
-	iss, err := m.Issue("default", 0)
+	iss, err := m.Issue("default", 0, Access{All: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +103,7 @@ func TestIssue_Validation(t *testing.T) {
 
 func TestRevoke(t *testing.T) {
 	m, _ := newManager(t)
-	iss, _ := m.Issue("phone", 0)
+	iss, _ := m.Issue("phone", 0, Access{All: true})
 	c, err := m.Revoke(iss.Client.ID)
 	if err != nil || !c.Revoked || c.RevokedAt == nil {
 		t.Fatalf("Revoke: %+v %v", c, err)
@@ -118,8 +121,8 @@ func TestRevoke(t *testing.T) {
 
 func TestPersistence(t *testing.T) {
 	m, dir := newManager(t)
-	a, _ := m.Issue("a", 0)
-	b, _ := m.Issue("b", 0)
+	a, _ := m.Issue("a", 0, Access{All: true})
+	b, _ := m.Issue("b", 0, Access{All: true})
 	if _, err := m.Revoke(b.Client.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +147,7 @@ func TestPersistence(t *testing.T) {
 
 func TestAuthorize_UnknownSerialFailsClosed(t *testing.T) {
 	m, dir := newManager(t)
-	iss, _ := m.Issue("a", 0)
+	iss, _ := m.Issue("a", 0, Access{All: true})
 	if err := os.Remove(filepath.Join(dir, clientsName)); err != nil {
 		t.Fatal(err)
 	}
@@ -163,13 +166,13 @@ func TestAuthorize_ForeignCARejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	other, _ := newManager(t)
-	foreign, _ := other.Issue("intruder", 0)
+	foreign, _ := other.Issue("intruder", 0, Access{All: true})
 	if _, err := m.Authorize(foreign.Cert); err == nil {
 		t.Fatal("certificate from another CA accepted")
 	}
 
 	// Self-signed certificate reusing a registered serial.
-	own, _ := m.Issue("legit", 0)
+	own, _ := m.Issue("legit", 0, Access{All: true})
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{SerialNumber: own.Cert.SerialNumber, Subject: pkix.Name{CommonName: "legit"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
@@ -182,7 +185,7 @@ func TestAuthorize_ForeignCARejected(t *testing.T) {
 
 func TestAuthorize_Expired(t *testing.T) {
 	m, _ := newManager(t)
-	iss, _ := m.Issue("a", 24*time.Hour)
+	iss, _ := m.Issue("a", 24*time.Hour, Access{All: true})
 	m.now = func() time.Time { return time.Now().Add(48 * time.Hour) }
 	if _, err := m.Authorize(iss.Cert); err == nil {
 		t.Fatal("expired certificate accepted")
@@ -191,7 +194,7 @@ func TestAuthorize_Expired(t *testing.T) {
 
 func TestRotateCA_RevokesEverything(t *testing.T) {
 	m, dir := newManager(t)
-	iss, _ := m.Issue("a", 0)
+	iss, _ := m.Issue("a", 0, Access{All: true})
 	before := m.CAInfo().Fingerprint
 	if err := m.RotateCA(); err != nil {
 		t.Fatal(err)
@@ -207,7 +210,7 @@ func TestRotateCA_RevokesEverything(t *testing.T) {
 			t.Errorf("%s not revoked", c.ID)
 		}
 	}
-	fresh, _ := m.Issue("b", 0)
+	fresh, _ := m.Issue("b", 0, Access{All: true})
 	if _, err := m.Authorize(fresh.Cert); err != nil {
 		t.Errorf("new certificate: %v", err)
 	}
@@ -219,7 +222,7 @@ func TestRotateCA_RevokesEverything(t *testing.T) {
 
 func TestPKCS12_RoundTrip(t *testing.T) {
 	m, _ := newManager(t)
-	iss, _ := m.Issue("a", 0)
+	iss, _ := m.Issue("a", 0, Access{All: true})
 	for _, legacy := range []bool{false, true} {
 		data, err := m.PKCS12(iss, "s3cret", legacy)
 		if err != nil {
@@ -256,7 +259,7 @@ func TestLoadError_RefusesWrites(t *testing.T) {
 	if m2.LoadError() == nil || m2.Pool() != nil {
 		t.Error("broken manager must trust nothing")
 	}
-	if _, err := m2.Issue("x", 0); !errors.Is(err, ErrUnavailable) {
+	if _, err := m2.Issue("x", 0, Access{All: true}); !errors.Is(err, ErrUnavailable) {
 		t.Errorf("Issue on broken state: %v", err)
 	}
 	if err := m2.RotateCA(); !errors.Is(err, ErrUnavailable) {
@@ -307,7 +310,7 @@ func failRenameTo(t *testing.T, suffix string) {
 
 func TestRotateCA_KeyWriteFailureChangesNothing(t *testing.T) {
 	m, dir := newManager(t)
-	iss, _ := m.Issue("a", 0)
+	iss, _ := m.Issue("a", 0, Access{All: true})
 	before := m.CAInfo().Fingerprint
 
 	failRenameTo(t, string(filepath.Separator)+caKeyName)
@@ -336,7 +339,7 @@ func TestRotateCA_KeyWriteFailureChangesNothing(t *testing.T) {
 
 func TestRotateCA_InterruptedBetweenRenamesIsRecovered(t *testing.T) {
 	m, dir := newManager(t)
-	old, _ := m.Issue("a", 0)
+	old, _ := m.Issue("a", 0, Access{All: true})
 	failRenameTo(t, string(filepath.Separator)+caCertName)
 	if err := m.RotateCA(); err == nil {
 		t.Fatal("rotation must report the failure")
@@ -358,7 +361,7 @@ func TestRotateCA_InterruptedBetweenRenamesIsRecovered(t *testing.T) {
 	if _, err := m2.Authorize(old.Cert); err == nil {
 		t.Error("certificate from the old CA accepted after recovery")
 	}
-	fresh, err := m2.Issue("b", 0)
+	fresh, err := m2.Issue("b", 0, Access{All: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +372,7 @@ func TestRotateCA_InterruptedBetweenRenamesIsRecovered(t *testing.T) {
 
 func TestRecover_DiscardsStagedFilesWhenNothingWasSwapped(t *testing.T) {
 	m, dir := newManager(t)
-	iss, _ := m.Issue("a", 0)
+	iss, _ := m.Issue("a", 0, Access{All: true})
 	os.WriteFile(filepath.Join(dir, caKeyName+nextSuffix), []byte("junk"), 0600)  //nolint:errcheck
 	os.WriteFile(filepath.Join(dir, caCertName+nextSuffix), []byte("junk"), 0600) //nolint:errcheck
 	m2, err := New(dir)
@@ -399,9 +402,9 @@ func TestRecover_MismatchedStagedCertIsReported(t *testing.T) {
 
 func TestIssue_SaveFailureRollsBack(t *testing.T) {
 	m, _ := newManager(t)
-	m.Issue("a", 0) //nolint:errcheck
+	m.Issue("a", 0, Access{All: true}) //nolint:errcheck
 	failRenameTo(t, clientsName)
-	if _, err := m.Issue("b", 0); err == nil {
+	if _, err := m.Issue("b", 0, Access{All: true}); err == nil {
 		t.Fatal("issue must fail when the registry cannot be saved")
 	}
 	if got := m.Clients(); len(got) != 1 {
@@ -411,7 +414,7 @@ func TestIssue_SaveFailureRollsBack(t *testing.T) {
 
 func TestRevoke_SaveFailureRollsBack(t *testing.T) {
 	m, _ := newManager(t)
-	iss, _ := m.Issue("a", 0)
+	iss, _ := m.Issue("a", 0, Access{All: true})
 	failRenameTo(t, clientsName)
 	if _, err := m.Revoke(iss.Client.ID); err == nil {
 		t.Fatal("revoke must fail when the registry cannot be saved")
@@ -423,7 +426,7 @@ func TestRevoke_SaveFailureRollsBack(t *testing.T) {
 
 func TestRotateCA_RegistryFailureStillRefusesOldCerts(t *testing.T) {
 	m, _ := newManager(t)
-	iss, _ := m.Issue("a", 0)
+	iss, _ := m.Issue("a", 0, Access{All: true})
 	failRenameTo(t, clientsName)
 	if err := m.RotateCA(); err == nil {
 		t.Fatal("the registry failure must be reported")
@@ -435,7 +438,7 @@ func TestRotateCA_RegistryFailureStillRefusesOldCerts(t *testing.T) {
 
 func TestOnChange_FiresOnRevokeAndRotate(t *testing.T) {
 	m, _ := newManager(t)
-	iss, _ := m.Issue("a", 0)
+	iss, _ := m.Issue("a", 0, Access{All: true})
 	n := 0
 	m.OnChange(func() { n++ })
 	m.Revoke(iss.Client.ID) //nolint:errcheck
@@ -455,18 +458,18 @@ func TestOnChange_FiresOnRevokeAndRotate(t *testing.T) {
 func TestIssue_NameRules(t *testing.T) {
 	m, _ := newManager(t)
 	for _, bad := range []string{"bad\x01name", "line\nbreak", "cr\rlf", "tab\tname", "del\x7f", string([]byte{0xff, 0xfe})} {
-		if _, err := m.Issue(bad, 0); !errors.As(err, new(InvalidError)) {
+		if _, err := m.Issue(bad, 0, Access{All: true}); !errors.As(err, new(InvalidError)) {
 			t.Errorf("Issue(%q) = %v, want InvalidError", bad, err)
 		}
 	}
 	// 64 characters is fine even when they take more than 64 bytes.
-	if _, err := m.Issue(strings.Repeat("é", 64), 0); err != nil {
+	if _, err := m.Issue(strings.Repeat("é", 64), 0, Access{All: true}); err != nil {
 		t.Errorf("64 two-byte characters: %v", err)
 	}
-	if _, err := m.Issue(strings.Repeat("é", 65), 0); err == nil {
+	if _, err := m.Issue(strings.Repeat("é", 65), 0, Access{All: true}); err == nil {
 		t.Error("65 characters accepted")
 	}
-	if _, err := m.Issue("Alice's laptop (2026)", 0); err != nil {
+	if _, err := m.Issue("Alice's laptop (2026)", 0, Access{All: true}); err != nil {
 		t.Errorf("ordinary name: %v", err)
 	}
 }
@@ -506,5 +509,149 @@ func TestEnsureDir_TightensExistingDirectory(t *testing.T) {
 	}
 	if fi, _ := os.Stat(dir); fi.Mode().Perm() != 0700 {
 		t.Errorf("dir mode %v, want 0700", fi.Mode().Perm())
+	}
+}
+
+func TestLoad_CertificatesFromBeforePerCertificateAccessOpenEverything(t *testing.T) {
+	m, dir := newManager(t)
+	iss, _ := m.Issue("old", 0, Access{Routes: []string{"r1"}})
+	// Rewrite the registry as the previous version stored it (no access fields).
+	var raw []map[string]interface{}
+	data, _ := os.ReadFile(filepath.Join(dir, clientsName))
+	json.Unmarshal(data, &raw) //nolint:errcheck
+	for _, c := range raw {
+		delete(c, "all_routes")
+		delete(c, "routes")
+	}
+	data, _ = json.Marshal(raw)
+	os.WriteFile(filepath.Join(dir, clientsName), data, 0600) //nolint:errcheck
+
+	m2, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := m2.Authorize(iss.Cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.AllRoutes || !c.Opens("anything") {
+		t.Errorf("a certificate from the previous version must keep opening every protected route: %+v", c)
+	}
+}
+
+func TestAccess(t *testing.T) {
+	m, dir := newManager(t)
+	if _, err := m.Issue("none", 0, Access{}); !errors.As(err, new(InvalidError)) {
+		t.Errorf("no sites chosen: %v", err)
+	}
+	iss, err := m.Issue("a", 0, Access{Routes: []string{"r1", "r1", " ", "r2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := iss.Client.Routes; len(got) != 2 || !iss.Client.Opens("r2") || iss.Client.Opens("r3") || iss.Client.AllRoutes {
+		t.Errorf("routes = %v", got)
+	}
+	n := 0
+	m.OnChange(func() { n++ })
+	if _, err := m.SetAccess(iss.Client.ID, Access{All: true, Routes: []string{"ignored"}}); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("SetAccess must notify so live connections are re-checked: %d", n)
+	}
+	if _, err := m.SetAccess(iss.Client.ID, Access{}); !errors.As(err, new(InvalidError)) {
+		t.Errorf("empty access: %v", err)
+	}
+	if _, err := m.SetAccess("client_missing", Access{All: true}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown id: %v", err)
+	}
+	m.SetAccess(iss.Client.ID, Access{Routes: []string{"r1", "r2"}}) //nolint:errcheck
+	if err := m.ForgetRoute("r1"); err != nil {
+		t.Fatal(err)
+	}
+	m2, _ := New(dir)
+	c, _ := m2.Client(iss.Client.ID)
+	if c.AllRoutes || len(c.Routes) != 1 || c.Routes[0] != "r2" {
+		t.Errorf("access not persisted correctly: %+v", c)
+	}
+}
+
+func TestCA_IsRestrictedAndCannotVouchForWebsites(t *testing.T) {
+	m, _ := newManager(t)
+	iss, _ := m.Issue("a", 0, Access{All: true})
+	if !m.CAInfo().Restricted {
+		t.Fatal("new CAs must be restricted")
+	}
+	// Client certificates still verify for client auth...
+	if _, err := iss.Cert.Verify(x509.VerifyOptions{Roots: m.Pool(), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		t.Fatalf("client certificate: %v", err)
+	}
+	// ...but a website certificate signed with the CA key is refused, even
+	// by a device that trusts the CA, because of the name constraints and
+	// the client-only EKU.
+	m.mu.RLock()
+	caCert, caKey := m.caCert, m.caKey
+	m.mu.RUnlock()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	for _, tc := range []struct {
+		name string
+		tmpl x509.Certificate
+	}{
+		{"dns", x509.Certificate{DNSNames: []string{"bank.example.com"}}},
+		{"ip", x509.Certificate{IPAddresses: []net.IP{net.ParseIP("192.168.1.1")}}},
+	} {
+		tmpl := tc.tmpl
+		tmpl.SerialNumber = big.NewInt(42)
+		tmpl.Subject = pkix.Name{CommonName: "bank.example.com"}
+		tmpl.NotBefore, tmpl.NotAfter = time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+		tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		der, err := x509.CreateCertificate(rand.Reader, &tmpl, caCert, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		forged, _ := x509.ParseCertificate(der)
+		if _, err := forged.Verify(x509.VerifyOptions{Roots: m.Pool(), DNSName: "bank.example.com"}); err == nil {
+			t.Errorf("%s: the restricted CA vouched for a website", tc.name)
+		}
+	}
+}
+
+func TestCA_FromEarlierVersionIsNotRestricted(t *testing.T) {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "old CA"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	old, _ := x509.ParseCertificate(der)
+	if isRestricted(old) {
+		t.Error("an unconstrained CA must not count as restricted")
+	}
+}
+
+func TestAppleProfile(t *testing.T) {
+	m, _ := newManager(t)
+	iss, _ := m.Issue(`Bob's "phone" <&>`, 0, Access{All: true})
+	p12, _ := m.PKCS12(iss, "correct horse battery", false)
+	profile, err := m.AppleProfile(iss, p12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Well-formed XML (plist) with the identity and the restricted CA.
+	dec := xml.NewDecoder(strings.NewReader(string(profile)))
+	for {
+		if _, err := dec.Token(); err != nil {
+			if err.Error() != "EOF" {
+				t.Fatalf("profile is not well-formed XML: %v", err)
+			}
+			break
+		}
+	}
+	for _, want := range []string{"com.apple.security.pkcs12", "com.apple.security.root", "&lt;&amp;&gt;"} {
+		if !strings.Contains(string(profile), want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(string(profile), "correct horse battery") {
+		t.Error("password must not be in the profile")
 	}
 }

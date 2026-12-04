@@ -23,12 +23,15 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,6 +49,9 @@ const (
 	clientsName = "clients.json"
 	// nextSuffix marks a new CA staged during creation or rotation; see writeCA.
 	nextSuffix = ".next"
+	// restrictedDomain is the only namespace the CA may vouch for (RFC 2606
+	// reserves .invalid, so no real site can be under it).
+	restrictedDomain = "client.proxygate.invalid"
 
 	// MaxNameLength is the longest client name, in characters.
 	MaxNameLength = 64
@@ -87,10 +93,55 @@ type Client struct {
 	CreatedAt   time.Time  `json:"created_at"`
 	Revoked     bool       `json:"revoked"`
 	RevokedAt   *time.Time `json:"revoked_at,omitempty"`
+
+	// Access: which routes the certificate opens. AllRoutes opens every
+	// route that requires a client certificate; otherwise only the route
+	// IDs in Routes.
+	AllRoutes bool     `json:"all_routes"`
+	Routes    []string `json:"routes"`
 }
 
 // Expired reports whether the certificate is past its NotAfter.
 func (c Client) Expired(now time.Time) bool { return now.After(c.NotAfter) }
+
+// Opens reports whether the certificate grants access to the route.
+func (c Client) Opens(routeID string) bool {
+	if c.AllRoutes {
+		return true
+	}
+	for _, r := range c.Routes {
+		if r == routeID {
+			return true
+		}
+	}
+	return false
+}
+
+// Access is the set of routes a certificate opens.
+type Access struct {
+	All    bool
+	Routes []string
+}
+
+func (a Access) normalized() (Access, error) {
+	if a.All {
+		return Access{All: true}, nil
+	}
+	seen := map[string]bool{}
+	var routes []string
+	for _, r := range a.Routes {
+		r = strings.TrimSpace(r)
+		if r == "" || seen[r] {
+			continue
+		}
+		seen[r] = true
+		routes = append(routes, r)
+	}
+	if len(routes) == 0 {
+		return Access{}, invalidf("choose at least one site, or all protected sites")
+	}
+	return Access{Routes: routes}, nil
+}
 
 // CAInfo describes the CA certificate for display.
 type CAInfo struct {
@@ -98,6 +149,10 @@ type CAInfo struct {
 	Fingerprint string    `json:"fingerprint"`
 	NotBefore   time.Time `json:"not_before"`
 	NotAfter    time.Time `json:"not_after"`
+	// Restricted is true when the CA can only issue client certificates and
+	// is name-constrained so it cannot vouch for any website. Only then is
+	// it safe for devices to trust it (as the Apple profile does).
+	Restricted bool `json:"restricted"`
 }
 
 // Issued is a freshly issued certificate together with its private key.
@@ -255,9 +310,19 @@ func (m *Manager) loadClients() error {
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", clientsName, err)
 	}
-	var clients []Client
-	if err := json.Unmarshal(data, &clients); err != nil {
+	// Certificates issued before per-certificate access existed have no
+	// all_routes field; they opened every protected route, so keep that.
+	var stored []struct {
+		Client
+		AllRoutes *bool `json:"all_routes"`
+	}
+	if err := json.Unmarshal(data, &stored); err != nil {
 		return fmt.Errorf("parsing %s: %w", clientsName, err)
+	}
+	clients := make([]Client, len(stored))
+	for i, sc := range stored {
+		clients[i] = sc.Client
+		clients[i].AllRoutes = sc.AllRoutes == nil || *sc.AllRoutes
 	}
 	m.clients = clients
 	return nil
@@ -328,6 +393,20 @@ func (m *Manager) generateCA() (*x509.Certificate, *ecdsa.PrivateKey, []byte, []
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 		MaxPathLenZero:        true,
+		// Restrict the CA so a device that trusts it (needed on macOS for
+		// browsers to offer the client certificate) cannot be fooled by a
+		// website certificate it signed: it may only issue client
+		// certificates, and any name it vouches for must be under a
+		// reserved .invalid domain, with no IP addresses.
+		ExtKeyUsage:                 []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		PermittedDNSDomainsCritical: true,
+		PermittedDNSDomains:         []string{restrictedDomain},
+		PermittedEmailAddresses:     []string{restrictedDomain},
+		PermittedURIDomains:         []string{restrictedDomain},
+		ExcludedIPRanges: []*net.IPNet{
+			{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
+			{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)},
+		},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -433,7 +512,25 @@ func (m *Manager) CAInfo() *CAInfo {
 		Fingerprint: Fingerprint(m.caCert),
 		NotBefore:   m.caCert.NotBefore,
 		NotAfter:    m.caCert.NotAfter,
+		Restricted:  isRestricted(m.caCert),
 	}
+}
+
+// isRestricted reports whether ca carries the client-only, name-constrained
+// limits set by generateCA (CAs from earlier versions do not).
+func isRestricted(ca *x509.Certificate) bool {
+	if !ca.PermittedDNSDomainsCritical || len(ca.PermittedDNSDomains) == 0 || len(ca.ExcludedIPRanges) < 2 {
+		return false
+	}
+	if len(ca.ExtKeyUsage) != 1 || ca.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth {
+		return false
+	}
+	for _, d := range ca.PermittedDNSDomains {
+		if !strings.HasSuffix(d, ".invalid") {
+			return false
+		}
+	}
+	return true
 }
 
 // CAPEM returns the CA certificate in PEM form, or nil.
@@ -475,9 +572,13 @@ func (m *Manager) Client(id string) (Client, bool) {
 
 // Issue creates a client certificate with the given display name. The CA is
 // created first if needed.
-func (m *Manager) Issue(name string, validity time.Duration) (*Issued, error) {
+func (m *Manager) Issue(name string, validity time.Duration, access Access) (*Issued, error) {
 	name = strings.TrimSpace(name)
 	if err := validateName(name); err != nil {
+		return nil, err
+	}
+	access, err := access.normalized()
+	if err != nil {
 		return nil, err
 	}
 	if validity <= 0 {
@@ -539,6 +640,8 @@ func (m *Manager) Issue(name string, validity time.Duration) (*Issued, error) {
 		NotBefore:   cert.NotBefore,
 		NotAfter:    cert.NotAfter,
 		CreatedAt:   now.UTC(),
+		AllRoutes:   access.All,
+		Routes:      access.Routes,
 	}
 	m.clients = append(m.clients, client)
 	if err := m.saveClientsLocked(); err != nil {
@@ -557,21 +660,164 @@ func (m *Manager) Issue(name string, validity time.Duration) (*Issued, error) {
 
 // PKCS12 bundles an issued certificate, its key and the CA into a
 // password-protected .p12 file for import into browsers and OS key stores.
-// legacy selects the older 3DES encoding that pre-2023 macOS, Windows and
-// Android key stores require; otherwise AES-256 is used.
-func (m *Manager) PKCS12(iss *Issued, password string, legacy bool) ([]byte, error) {
+// By default it uses the 3DES encoding every key store accepts (Android and
+// older macOS, iOS and Windows report a "wrong password" for AES files);
+// with a generated or 12+ character password that is still strong. modern
+// selects AES-256 for platforms that require it.
+func (m *Manager) PKCS12(iss *Issued, password string, modern bool) ([]byte, error) {
 	m.mu.RLock()
 	ca := m.caCert
 	m.mu.RUnlock()
-	enc := pkcs12.Modern2023
-	if legacy {
-		enc = pkcs12.LegacyDES
+	enc := pkcs12.LegacyDES
+	if modern {
+		enc = pkcs12.Modern2023
 	}
 	var chain []*x509.Certificate
 	if ca != nil {
 		chain = []*x509.Certificate{ca}
 	}
 	return enc.Encode(iss.Key, iss.Cert, chain, password)
+}
+
+// SetAccess changes which routes a certificate opens. Live connections that
+// lose access are cut (via the change listeners).
+func (m *Manager) SetAccess(id string, access Access) (Client, error) {
+	access, err := access.normalized()
+	if err != nil {
+		return Client{}, err
+	}
+	c, err := m.updateClient(id, func(c *Client) {
+		c.AllRoutes, c.Routes = access.All, access.Routes
+	})
+	if err == nil {
+		m.notify()
+	}
+	return c, err
+}
+
+// ForgetRoute removes a deleted route from every certificate's access list.
+func (m *Manager) ForgetRoute(routeID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.loadErr != nil {
+		return ErrUnavailable
+	}
+	prev := make([]Client, len(m.clients))
+	copy(prev, m.clients)
+	changed := false
+	for i := range m.clients {
+		var keep []string
+		for _, r := range m.clients[i].Routes {
+			if r == routeID {
+				changed = true
+				continue
+			}
+			keep = append(keep, r)
+		}
+		m.clients[i].Routes = keep
+	}
+	if !changed {
+		return nil
+	}
+	if err := m.saveClientsLocked(); err != nil {
+		m.clients = prev
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) updateClient(id string, fn func(*Client)) (Client, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.loadErr != nil {
+		return Client{}, ErrUnavailable
+	}
+	for i := range m.clients {
+		if m.clients[i].ID != id {
+			continue
+		}
+		prev := m.clients[i]
+		fn(&m.clients[i])
+		if err := m.saveClientsLocked(); err != nil {
+			m.clients[i] = prev
+			return Client{}, err
+		}
+		return m.clients[i], nil
+	}
+	return Client{}, ErrNotFound
+}
+
+// AppleProfile wraps a .p12 (and, if the CA is restricted, the CA itself)
+// in an Apple configuration profile (.mobileconfig): one file that installs
+// the certificate on macOS, iOS and iPadOS and makes the system consider it
+// valid, so Safari and Chrome offer it. The .p12 password is not included;
+// the installer asks for it.
+func (m *Manager) AppleProfile(iss *Issued, p12 []byte) ([]byte, error) {
+	m.mu.RLock()
+	ca := m.caCert
+	m.mu.RUnlock()
+	uuid := func() string {
+		b := make([]byte, 16)
+		_, _ = rand.Read(b)
+		b[6] = (b[6] & 0x0f) | 0x40
+		b[8] = (b[8] & 0x3f) | 0x80
+		return fmt.Sprintf("%X-%X-%X-%X-%X", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	}
+	esc := func(v string) string {
+		var b strings.Builder
+		_ = xmlEscape(&b, v)
+		return b.String()
+	}
+	b64 := func(d []byte) string { return base64Wrap(d) }
+	base := "io.proxygate.client." + iss.Client.ID
+	var payloads strings.Builder
+	fmt.Fprintf(&payloads, `		<dict>
+			<key>PayloadType</key><string>com.apple.security.pkcs12</string>
+			<key>PayloadVersion</key><integer>1</integer>
+			<key>PayloadIdentifier</key><string>%s.identity</string>
+			<key>PayloadUUID</key><string>%s</string>
+			<key>PayloadDisplayName</key><string>Client certificate %s</string>
+			<key>PayloadCertificateFileName</key><string>%s.p12</string>
+			<key>PayloadContent</key>
+			<data>
+%s
+			</data>
+		</dict>
+`, base, uuid(), esc(iss.Client.Name), esc(iss.Client.Name), b64(p12))
+	if ca != nil && isRestricted(ca) {
+		fmt.Fprintf(&payloads, `		<dict>
+			<key>PayloadType</key><string>com.apple.security.root</string>
+			<key>PayloadVersion</key><integer>1</integer>
+			<key>PayloadIdentifier</key><string>%s.ca</string>
+			<key>PayloadUUID</key><string>%s</string>
+			<key>PayloadDisplayName</key><string>%s (client certificates only)</string>
+			<key>PayloadCertificateFileName</key><string>proxygate-client-ca.crt</string>
+			<key>PayloadContent</key>
+			<data>
+%s
+			</data>
+		</dict>
+`, base, uuid(), esc(ca.Subject.CommonName), b64(ca.Raw))
+	}
+	profile := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+%s	</array>
+	<key>PayloadDisplayName</key><string>ProxyGate access: %s</string>
+	<key>PayloadDescription</key><string>Installs the client certificate "%s" so this device can open sites protected by ProxyGate. The ProxyGate CA it includes can only vouch for client certificates, not websites.</string>
+	<key>PayloadIdentifier</key><string>%s</string>
+	<key>PayloadOrganization</key><string>ProxyGate</string>
+	<key>PayloadType</key><string>Configuration</string>
+	<key>PayloadUUID</key><string>%s</string>
+	<key>PayloadVersion</key><integer>1</integer>
+	<key>PayloadRemovalDisallowed</key><false/>
+</dict>
+</plist>
+`, payloads.String(), esc(iss.Client.Name), esc(iss.Client.Name), base, uuid())
+	return []byte(profile), nil
 }
 
 // Revoke marks a client certificate revoked. Revoking twice is not an error.
@@ -803,4 +1049,25 @@ func syncDir(dir string) error {
 	defer func() { _ = d.Close() }()
 	_ = d.Sync()
 	return nil
+}
+
+func xmlEscape(b *strings.Builder, v string) error {
+	return xml.EscapeText(b, []byte(v))
+}
+
+// base64Wrap encodes d as base64 in 64-character lines, as plist <data> uses.
+func base64Wrap(d []byte) string {
+	enc := base64.StdEncoding.EncodeToString(d)
+	var b strings.Builder
+	for i := 0; i < len(enc); i += 64 {
+		end := i + 64
+		if end > len(enc) {
+			end = len(enc)
+		}
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString("\t\t\t" + enc[i:end])
+	}
+	return b.String()
 }

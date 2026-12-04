@@ -148,6 +148,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/mtls/ca.crt", s.handleDownloadMTLSCA)
 	s.mux.HandleFunc("POST /api/mtls/clients", s.handleIssueMTLSClient)
 	s.mux.HandleFunc("POST /api/mtls/clients/{id}/revoke", s.handleRevokeMTLSClient)
+	s.mux.HandleFunc("PUT /api/mtls/clients/{id}/access", s.handleUpdateMTLSClientAccess)
 
 	// Health check (for load balancers and k8s probes)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
@@ -434,21 +435,20 @@ func (s *Server) handleSecurityStatus(w http.ResponseWriter, r *http.Request) {
 // (e.g. cert_file) the client did not include. ID and timestamps are
 // accepted so a GET → edit → PUT round-trip works, but they are ignored.
 type routeInput struct {
-	ID                 *string   `json:"id"`
-	Name               *string   `json:"name"`
-	Domain             *string   `json:"domain"`
-	PathPrefix         *string   `json:"path_prefix"`
-	TargetHost         *string   `json:"target_host"`
-	TargetPort         *int      `json:"target_port"`
-	TLSEnabled         *bool     `json:"tls_enabled"`
-	CertFile           *string   `json:"cert_file"`
-	KeyFile            *string   `json:"key_file"`
-	AutoCert           *bool     `json:"auto_cert"`
-	MTLS               *string   `json:"mtls"`
-	MTLSAllowedClients *[]string `json:"mtls_allowed_clients"`
-	Enabled            *bool     `json:"enabled"`
-	CreatedAt          *string   `json:"created_at"`
-	UpdatedAt          *string   `json:"updated_at"`
+	ID         *string `json:"id"`
+	Name       *string `json:"name"`
+	Domain     *string `json:"domain"`
+	PathPrefix *string `json:"path_prefix"`
+	TargetHost *string `json:"target_host"`
+	TargetPort *int    `json:"target_port"`
+	TLSEnabled *bool   `json:"tls_enabled"`
+	CertFile   *string `json:"cert_file"`
+	KeyFile    *string `json:"key_file"`
+	AutoCert   *bool   `json:"auto_cert"`
+	MTLS       *string `json:"mtls"`
+	Enabled    *bool   `json:"enabled"`
+	CreatedAt  *string `json:"created_at"`
+	UpdatedAt  *string `json:"updated_at"`
 }
 
 // apply validates in and merges it into r.
@@ -505,25 +505,6 @@ func (in routeInput) apply(r *config.ProxyRoute) error {
 		}
 		r.MTLS = mode
 	}
-	if in.MTLSAllowedClients != nil {
-		seen := map[string]bool{}
-		ids := []string{}
-		for _, raw := range *in.MTLSAllowedClients {
-			id := strings.TrimSpace(raw)
-			if id == "" || seen[id] {
-				continue
-			}
-			if !routeIDRe.MatchString(id) {
-				return badRequest("invalid client certificate id %q", raw)
-			}
-			seen[id] = true
-			ids = append(ids, id)
-		}
-		if len(ids) == 0 {
-			ids = nil
-		}
-		r.MTLSAllowedClients = ids
-	}
 	if in.TLSEnabled != nil {
 		r.TLSEnabled = *in.TLSEnabled
 	}
@@ -535,23 +516,12 @@ func (in routeInput) apply(r *config.ProxyRoute) error {
 	return nil
 }
 
-// applyRoute returns the update function for a route: field validation
-// first (in.apply), then a check that every allow-listed client exists. It
-// runs inside the config manager's update, so nothing is saved on error.
+// applyRoute returns the update function for a route. It runs inside the
+// config manager's update, so nothing is saved on a validation error.
+// Which certificates open a route is stored on the certificates (see
+// /api/mtls/clients), not on the route.
 func (s *Server) applyRoute(in routeInput) func(*config.ProxyRoute) error {
-	return func(r *config.ProxyRoute) error {
-		if err := in.apply(r); err != nil {
-			return err
-		}
-		if in.MTLSAllowedClients != nil {
-			for _, id := range r.MTLSAllowedClients {
-				if _, ok := s.mtls.Client(id); !ok {
-					return badRequest("unknown client certificate %q", id)
-				}
-			}
-		}
-		return nil
-	}
+	return in.apply
 }
 
 // ensureCAForRoute creates the client CA once a saved route requires client
@@ -661,6 +631,10 @@ func (s *Server) handleDeleteRoute(w http.ResponseWriter, r *http.Request) {
 	if err := s.configMgr.RemoveRoute(id); err != nil {
 		writeUpdateError(w, err)
 		return
+	}
+	// Certificates granted this route no longer need to list it.
+	if err := s.mtls.ForgetRoute(id); err != nil {
+		s.logger.Warn("could not remove deleted route from client certificate access", "route", id, "error", err)
 	}
 
 	s.wsHub.Broadcast(WSMessage{Type: "route_deleted", Payload: map[string]string{"id": id}})

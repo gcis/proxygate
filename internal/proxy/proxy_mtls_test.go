@@ -195,7 +195,8 @@ func newMTLSHarness(t *testing.T, routes func(certFile, keyFile string, bport in
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &mtlsHarness{t: t, httpPort: freePort(t), httpsPort: freePort(t), pool: pool, mgr: mgr}
+	ports := freePorts(t, 2)
+	h := &mtlsHarness{t: t, httpPort: ports[0], httpsPort: ports[1], pool: pool, mgr: mgr}
 	_ = mgr.Update(func(c *config.Config) {
 		c.Server.HTTPPort, c.Server.HTTPSPort = h.httpPort, h.httpsPort
 		c.Routes = routes(certFile, keyFile, backendPort(t, backend))

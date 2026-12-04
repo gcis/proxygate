@@ -17,6 +17,7 @@
             <nav class="site-nav" aria-label="Site">
                 <a href="./">Overview</a>
                 <a href="./#quickstart">Quick start</a>
+                <a href="client-certificates.html">Client certificates</a>
                 <a href="security.html" class="active" aria-current="page">Security</a>
                 <a href="api.html">API reference</a>
                 <a class="gh-btn" href="https://github.com/gcis/proxygate" aria-label="ProxyGate on GitHub"><span class="gh-prompt" aria-hidden="true">$</span>github<span class="gh-arrow" aria-hidden="true">↗</span></a>
@@ -228,7 +229,7 @@ sudo -u proxygate proxygate passwd --config /opt/proxygate/data/proxygate.json -
 
             <section class="endpoint-group" id="mtls">
                 <h2>Mutual TLS for proxied sites</h2>
-                <p>Routes can require visitors to present a client certificate. Each certificate opens only the routes chosen for it (or, explicitly, every protected route). Set the default on the <strong>Client Certs</strong> page and override it per route in the route editor. This protects the proxied sites, not the admin UI.</p>
+                <p>Routes can require visitors to present a client certificate (setup and troubleshooting: <a href="client-certificates.html">Client certificates</a>). Each certificate opens only the routes chosen for it (or, explicitly, every protected route). Set the default on the <strong>Client Certs</strong> page and override it per route in the route editor. This protects the proxied sites, not the admin UI.</p>
                 <ul>
                     <li><strong>What is checked.</strong> A certificate is accepted only if the current client CA signed it, it is within its validity period, it is listed in <code>data/mtls/clients.json</code>, it is not revoked, and it opens the route being requested. If that file is lost, every certificate is refused rather than accepted.</li>
                     <li><strong>A CA devices can trust.</strong> macOS only treats an installed client certificate as valid, so that Safari and Chrome offer it, if its CA is trusted. New ProxyGate CAs are therefore restricted: their extended key usage allows client certificates only, and critical name constraints limit them to a reserved <code>.invalid</code> domain with no IP addresses. A device that trusts the CA still rejects any website certificate signed with its key. The Apple profile installs the CA only when it is restricted. A CA from an earlier version is flagged in the UI; rotating it creates a restricted one.</li>
@@ -360,6 +361,7 @@ sudo -u proxygate proxygate passwd --config /opt/proxygate/data/proxygate.json -
             <span>ProxyGate · MIT License</span>
             <div class="footer-links">
                 <a href="/" data-console-link>Admin UI</a>
+                <a href="client-certificates.html">Client certificates</a>
                 <a href="api.html">API reference</a>
                 <a href="https://github.com/gcis/proxygate" target="_blank" rel="noopener noreferrer">GitHub</a>
             </div>

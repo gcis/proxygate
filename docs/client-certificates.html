@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Client certificates — ProxyGate</title>
+    <meta name="description" content="Protect sites behind ProxyGate with client certificates (mutual TLS): issue one per device, install it on a Mac, iPhone, Windows, Android or Firefox, and fix the common problems.">
+    <link rel="stylesheet" href="docs.css?v=20261127k">
+</head>
+<body>
+    <header class="site-header">
+        <div class="site-header-inner">
+            <a href="./" class="brand-link">
+                <span class="brand-mark" aria-hidden="true"></span>
+                <span>ProxyGate</span>
+            </a>
+            <nav class="site-nav" aria-label="Site">
+                <a href="./">Overview</a>
+                <a href="./#quickstart">Quick start</a>
+                <a href="client-certificates.html" class="active" aria-current="page">Client certificates</a>
+                <a href="security.html">Security</a>
+                <a href="api.html">API reference</a>
+                <a class="gh-btn" href="https://github.com/gcis/proxygate" aria-label="ProxyGate on GitHub"><span class="gh-prompt" aria-hidden="true">$</span>github<span class="gh-arrow" aria-hidden="true">↗</span></a>
+            </nav>
+            <a href="/" class="btn btn-primary" data-console-link>Open admin UI</a>
+        </div>
+    </header>
+
+    <div class="api-layout">
+        <aside class="api-sidebar" aria-label="Client certificate topics">
+            <div class="api-nav-group">
+                <h3>Basics</h3>
+                <a href="#how-it-works">How it works</a>
+                <a href="#before-you-start">Before you start</a>
+            </div>
+            <div class="api-nav-group">
+                <h3>Set up a device</h3>
+                <a href="#issue">1. Issue a certificate</a>
+                <a href="#download">2. Download</a>
+                <a href="#install">3. Install</a>
+                <a href="#protect">4. Protect the sites</a>
+                <a href="#test">5. Test</a>
+            </div>
+            <div class="api-nav-group">
+                <h3>Install by platform</h3>
+                <a href="#mac">Mac</a>
+                <a href="#ios">iPhone and iPad</a>
+                <a href="#windows">Windows</a>
+                <a href="#android">Android</a>
+                <a href="#firefox">Firefox</a>
+                <a href="#curl">curl and scripts</a>
+            </div>
+            <div class="api-nav-group">
+                <h3>Day to day</h3>
+                <a href="#edit-sites">Change what a certificate opens</a>
+                <a href="#revoke">Revoke a lost device</a>
+                <a href="#rotate">Rotate the CA</a>
+                <a href="#backend">Use the identity in your app</a>
+                <a href="#automation">Automate with the API</a>
+            </div>
+            <div class="api-nav-group">
+                <h3>Troubleshooting</h3>
+                <a href="#no-prompt">No certificate prompt</a>
+                <a href="#keychain-prompt">Safari keeps asking for a password</a>
+                <a href="#untrusted">"Untrusted" or "Not Verified"</a>
+                <a href="#wrong-password">"Wrong password" on import</a>
+                <a href="#still-403">403 with a certificate installed</a>
+                <a href="#other-errors">400, 421 and other errors</a>
+                <a href="#logs">Reading the log</a>
+            </div>
+        </aside>
+
+        <main class="api-main">
+            <div class="api-intro">
+                <h1>Client certificates</h1>
+                <p>Mutual TLS lets a site behind ProxyGate admit only devices that hold a certificate you issued: a phone, a laptop, a CI runner. There's no password page in front of your app; a visitor without a certificate gets <code>403</code> before any request reaches it. This guide walks through setting up a device and fixing the problems people usually hit.</p>
+                <div class="api-toolbar">
+                    <input type="search" id="apiSearchInput" class="api-search" placeholder="Filter topics..." aria-label="Filter client certificate topics">
+                </div>
+            </div>
+
+            <section class="endpoint-group" id="basics">
+                <h2>Basics</h2>
+                <div class="endpoint" id="how-it-works">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">How it works</span>
+                        <span class="endpoint-desc">certificates are keys, sites are doors</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <ul>
+                            <li><strong>A certificate is a key for one device or person.</strong> Issue a separate one for each device, so a lost phone can be revoked without affecting anything else.</li>
+                            <li><strong>Each certificate opens only the sites you choose.</strong> You can also choose "every protected site", which includes sites you protect later. A certificate for <code>casa.example.com</code> does not open <code>admin.example.com</code>.</li>
+                            <li><strong>A site asks for a certificate only once it is protected</strong>, meaning its route is set to <em>Required</em>, or the default is set to require certificates everywhere. Unprotected sites never prompt.</li>
+                            <li><strong>Protection can cover part of a site.</strong> A route for <code>app.example.com/admin</code> can require a certificate while <code>app.example.com/</code> stays public.</li>
+                            <li><strong>ProxyGate runs its own certificate authority (CA)</strong> in <code>data/mtls/</code>. It is created the first time you issue a certificate. It can only sign client certificates and cannot vouch for any website, so devices can trust it safely.</li>
+                        </ul>
+                    </div>
+                </div>
+                <div class="endpoint" id="before-you-start">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">Before you start</span>
+                        <span class="endpoint-desc">the site needs HTTPS</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>Client certificates are part of the TLS handshake, so the site must be served over HTTPS: <em>Enable TLS</em> must be on for its route (request a certificate on the <strong>Certificates</strong> page first). A route that requires a client certificate without TLS refuses every request, and the Client Certs page warns about it.</p>
+                        <p>Issuing a certificate returns its private key to your browser. If the admin UI is reached over plain HTTP from another machine, the key crosses the network unencrypted. Prefer localhost, a VPN, or HTTPS for the admin UI (<code>security.admin_tls</code>). With <code>security.require_secure_login</code> on, ProxyGate refuses to issue certificates over plain HTTP from another machine.</p>
+                    </div>
+                </div>
+            </section>
+
+            <section class="endpoint-group" id="setup">
+                <h2>Set up a device</h2>
+                <p>All of this happens on the <strong>Client Certs</strong> page of the admin UI. After you issue a certificate, a <em>Next steps</em> panel walks you through the rest.</p>
+                <div class="endpoint" id="issue">
+                    <div class="endpoint-header">
+                        <span class="method tag-default">1</span>
+                        <span class="endpoint-path">Issue a certificate</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <ol>
+                            <li>Under <em>Who is it for?</em>, enter the device or person, for example <code>alice-iphone</code>. This name is sent to your app in the <code>X-Client-Cert-Cn</code> header.</li>
+                            <li>Under <em>Which sites can it open?</em>, tick the sites, or choose <em>Every protected site</em>. Each site shows whether it is <em>protected</em>, <em>not protected yet</em> or <em>HTTP only</em>.</li>
+                            <li>Keep <em>Valid for</em> at 365 days unless you need otherwise (maximum 1825).</li>
+                            <li>Click <strong>Issue Certificate</strong>.</li>
+                        </ol>
+                        <p>From a site's route settings, <strong>Issue a certificate for this site</strong> opens this form with that site already ticked.</p>
+                    </div>
+                </div>
+                <div class="endpoint" id="download">
+                    <div class="endpoint-header">
+                        <span class="method tag-default">2</span>
+                        <span class="endpoint-path">Download</span>
+                        <span class="endpoint-desc">now: the key is not kept</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>ProxyGate does not keep the private key. The downloads disappear when you press <em>Done</em>, open another page or sign out; if that happens before you have downloaded, revoke the certificate and issue a new one.</p>
+                        <ul>
+                            <li><strong>Mac, iPhone, iPad: <code>.mobileconfig</code>.</strong> One file that installs the certificate and the ProxyGate CA together, so the device treats the certificate as valid and Safari and Chrome offer it.</li>
+                            <li><strong>Windows, Android, Firefox: <code>.p12</code>.</strong> The certificate and its key in one password-protected file, in the format every system accepts.</li>
+                            <li><strong>curl and scripts: <code>.crt</code> + <code>.key</code>.</strong> PEM files.</li>
+                        </ul>
+                        <p>Note the <strong>password</strong> shown next to the downloads: 20 letters and digits, with no spaces or dashes. The installer asks for it. <em>Copy</em> works even when the admin UI is on plain HTTP.</p>
+                    </div>
+                </div>
+                <div class="endpoint" id="install">
+                    <div class="endpoint-header">
+                        <span class="method tag-default">3</span>
+                        <span class="endpoint-path">Install</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>The panel picks your platform automatically; the steps for each are <a href="#mac">below</a>. Get the file onto the device however suits you: download it there directly, AirDrop it, or use a USB stick. Don't email it; the file plus its password is the key.</p>
+                    </div>
+                </div>
+                <div class="endpoint" id="protect">
+                    <div class="endpoint-header">
+                        <span class="method tag-default">4</span>
+                        <span class="endpoint-path">Protect the sites</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>The panel lists the sites the certificate opens. A site marked <em>still public</em> lets anyone in; click <strong>Require a certificate here</strong> to protect it. You can also do it in the site's route settings, under <em>Client certificate (mTLS)</em> → <em>Required</em>.</p>
+                        <p>Protect a site only once a certificate that opens it is installed somewhere, or you lock yourself out of it. The Client Certs page warns about protected sites that no active certificate opens.</p>
+                    </div>
+                </div>
+                <div class="endpoint" id="test">
+                    <div class="endpoint-header">
+                        <span class="method tag-default">5</span>
+                        <span class="endpoint-path">Test</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>Use the <strong>Open …</strong> links in the panel. The browser asks which certificate to use; pick the one you just installed. If it doesn't ask, see <a href="#no-prompt">No certificate prompt</a>.</p>
+                    </div>
+                </div>
+            </section>
+
+            <section class="endpoint-group" id="platforms">
+                <h2>Install by platform</h2>
+                <div class="endpoint" id="mac">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">Mac</span>
+                        <span class="endpoint-desc">Safari, Chrome, Edge</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <ol>
+                            <li>Double-click the <code>.mobileconfig</code> file.</li>
+                            <li>Open <strong>System Settings → General → Device Management</strong> (on older macOS: <strong>Privacy &amp; Security → Profiles</strong>), select <strong>ProxyGate access</strong>, click <strong>Install</strong>, and confirm with your Mac password.</li>
+                            <li>Enter the certificate password from the admin UI when asked.</li>
+                            <li>Open the site. The first time, macOS may ask for your Mac login password so Safari can use the key: enter it and click <strong>Always Allow</strong> (see <a href="#keychain-prompt">Safari keeps asking</a>).</li>
+                        </ol>
+                        <p>To remove it later, delete <em>ProxyGate access</em> in the same settings pane.</p>
+                    </div>
+                </div>
+                <div class="endpoint" id="ios">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">iPhone and iPad</span>
+                        <span class="endpoint-desc">Safari and apps using it</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <ol>
+                            <li>Download the <code>.mobileconfig</code> in Safari (or AirDrop it) and tap <strong>Allow</strong>.</li>
+                            <li>Open <strong>Settings</strong>; <strong>Profile Downloaded</strong> appears near the top. Tap it, then <strong>Install</strong>, and enter your passcode and then the certificate password.</li>
+                            <li>iOS labels the profile <em>Not Verified</em> because it isn't signed by Apple or a public company. That is expected.</li>
+                        </ol>
+                    </div>
+                </div>
+                <div class="endpoint" id="windows">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">Windows</span>
+                        <span class="endpoint-desc">Edge, Chrome</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <ol>
+                            <li>Double-click the <code>.p12</code> file.</li>
+                            <li>Choose <strong>Current User</strong>, click <em>Next</em>, enter the password, and keep <em>Automatically select the certificate store</em>.</li>
+                        </ol>
+                        <p>Windows may describe the certificate as not trusted, because the CA is private. That does not stop it working.</p>
+                    </div>
+                </div>
+                <div class="endpoint" id="android">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">Android</span>
+                        <span class="endpoint-desc">Chrome</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <ol>
+                            <li>Download the <code>.p12</code> file.</li>
+                            <li>Open <strong>Settings → Security → Encryption &amp; credentials → Install a certificate → VPN &amp; app user certificate</strong> (wording varies by manufacturer), pick the file and enter the password.</li>
+                        </ol>
+                    </div>
+                </div>
+                <div class="endpoint" id="firefox">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">Firefox</span>
+                        <span class="endpoint-desc">any desktop</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>Firefox keeps its own certificates. Open <strong>Settings → Privacy &amp; Security → Certificates → View Certificates → Your Certificates → Import</strong>, pick the <code>.p12</code> file and enter the password.</p>
+                    </div>
+                </div>
+                <div class="endpoint" id="curl">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">curl and scripts</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <pre>curl --cert alice-ci.crt --key alice-ci.key https://app.example.com/</pre>
+                        <p>Keep the <code>.key</code> file readable only by the account that uses it (<code>chmod 600</code>).</p>
+                    </div>
+                </div>
+            </section>
+
+            <section class="endpoint-group" id="day-to-day">
+                <h2>Day to day</h2>
+                <div class="endpoint" id="edit-sites">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">Change what a certificate opens</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>In the <em>Certificates</em> list, click <strong>Edit sites</strong>. Changes apply at once, and open connections to sites the certificate no longer opens are closed. There is no need to reinstall anything on the device. A site's route settings show which certificates open it.</p>
+                    </div>
+                </div>
+                <div class="endpoint" id="revoke">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">Revoke a lost device</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>Click <strong>Revoke</strong> next to the certificate. It stops opening any site immediately, including WebSocket and streaming connections that are already open. Revocation cannot be undone; if the device turns up again, issue it a new certificate.</p>
+                    </div>
+                </div>
+                <div class="endpoint" id="rotate">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">Rotate the CA</span>
+                        <span class="endpoint-desc">replaces every certificate</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p><strong>Rotate CA</strong> creates a new CA and revokes every certificate issued so far. Use it if <code>data/mtls/ca.key</code> may have leaked.</p>
+                        <p>Also use it if the Certificate Authority panel says the CA <em>was created by an earlier version and is not restricted</em>. Such a CA is left out of the Mac and iPhone profile, so those devices show the certificate as untrusted and browsers may not offer it. After rotating, issue and install new certificates for your devices.</p>
+                    </div>
+                </div>
+                <div class="endpoint" id="backend">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">Use the identity in your app</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>On protected routes ProxyGate tells your app which certificate was used:</p>
+                        <pre>X-Client-Cert-Id:          client_7318dd2ec087bad7
+X-Client-Cert-Cn:          alice-iphone
+X-Client-Cert-Serial:      7318DD2EC087BAD7...
+X-Client-Cert-Fingerprint: 5E:0E:45:E8:...</pre>
+                        <p>Any copies a client sends are removed on every route, in every spelling, so your app can trust these headers as long as it only accepts connections from ProxyGate (bind it to <code>127.0.0.1</code> or firewall it).</p>
+                    </div>
+                </div>
+                <div class="endpoint" id="automation">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">Automate with the API</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>Everything here is also in the <a href="api.html#mtls">API</a>. For example, a certificate for a CI job that opens one route:</p>
+                        <pre>curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"ci-runner","routes":["route_1"]}' \
+  http://127.0.0.1:9090/api/mtls/clients &gt; issued.json
+jq -r .cert_pem issued.json &gt; ci-runner.crt
+jq -r .key_pem  issued.json &gt; ci-runner.key &amp;&amp; chmod 600 ci-runner.key</pre>
+                    </div>
+                </div>
+            </section>
+
+            <section class="endpoint-group" id="troubleshooting">
+                <h2>Troubleshooting</h2>
+                <div class="endpoint" id="no-prompt">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">No certificate prompt, then 403</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <ul>
+                            <li><strong>The browser remembers a cancelled choice.</strong> If you once dismissed the certificate prompt, Safari and Chrome keep sending no certificate until they restart. Quit the browser completely (Cmd+Q on a Mac) and reopen it.</li>
+                            <li><strong>Mac: the certificate is installed but its CA isn't.</strong> The browser doesn't offer certificates the system considers invalid. Install the <code>.mobileconfig</code> rather than the <code>.p12</code>. If the profile came from a CA created by an earlier version, <a href="#rotate">rotate the CA</a> and issue a new certificate.</li>
+                            <li><strong>The site isn't protected yet</strong>, so it never asks. Check that its route is set to <em>Required</em>.</li>
+                            <li><strong>Firefox</strong> only uses certificates imported into Firefox itself, not the system's.</li>
+                        </ul>
+                    </div>
+                </div>
+                <div class="endpoint" id="keychain-prompt">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">Safari keeps asking for a password</span>
+                        <span class="endpoint-desc">macOS keychain, not ProxyGate</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>The prompt says something like <em>"Safari wants to sign using key … in your keychain"</em>. It is macOS asking whether Safari may use the certificate's private key, and it wants your <strong>Mac login password</strong>, not the certificate password.</p>
+                        <ol>
+                            <li>Enter your Mac password and click <strong>Always Allow</strong>, not <em>Allow</em>.</li>
+                            <li>If it keeps coming back: open <strong>Keychain Access</strong> → <em>login</em> → <em>My Certificates</em>, expand the certificate, double-click its <strong>private key</strong> → <strong>Access Control</strong> → <em>Allow all applications to access this item</em> → <strong>Save Changes</strong>. Any app on the Mac can then use that one key without asking; <em>Always Allow</em> is the narrower fix when it sticks.</li>
+                        </ol>
+                    </div>
+                </div>
+                <div class="endpoint" id="untrusted">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">"Untrusted", "Not Verified", "issued by an untrusted authority"</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>The certificate comes from your private ProxyGate CA, which the operating system doesn't know. The check that matters happens on the server: ProxyGate verifies the certificate against its own CA, so the label alone doesn't break anything.</p>
+                        <p>On a Mac it can stop browsers offering the certificate, though. The <code>.mobileconfig</code> fixes that by installing the CA as well. Don't mark a CA as trusted by hand unless the Certificate Authority panel says it is <em>restricted</em>; an unrestricted CA could be used to impersonate websites to that device.</p>
+                    </div>
+                </div>
+                <div class="endpoint" id="wrong-password">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">"Wrong password" when importing</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <ul>
+                            <li>Use <em>Copy</em> rather than retyping. The password is case-sensitive and contains only letters and digits.</li>
+                            <li>If you chose <em>Modern AES</em> under <em>Advanced</em>, Android and older macOS, iOS and Windows versions reject the file with a misleading "wrong password". Issue a new certificate with the default <em>Compatible</em> format.</li>
+                        </ul>
+                    </div>
+                </div>
+                <div class="endpoint" id="still-403">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">403 even with a certificate installed</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <ul>
+                            <li><strong>The certificate doesn't open this site.</strong> Check its <em>Opens</em> column and use <strong>Edit sites</strong>.</li>
+                            <li><strong>It is revoked or expired</strong>, or the CA was rotated after it was issued. Issue a new one.</li>
+                            <li><strong>The browser picked another certificate</strong>, for example an old one still on the device. Remove old ProxyGate certificates from the device, then restart the browser.</li>
+                            <li><strong>The site is HTTP only.</strong> Enable TLS on its route.</li>
+                        </ul>
+                        <p>The refusal shown to the visitor never says why, so that outsiders can't probe your certificates. The ProxyGate log has the reason (see <a href="#logs">Reading the log</a>).</p>
+                    </div>
+                </div>
+                <div class="endpoint" id="other-errors">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">400, 421 and connection errors</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <ul>
+                            <li><strong>400 Bad Request - malformed path</strong>: the URL contains <code>..</code>, <code>//</code>, a backslash, or an encoded dot or slash. ProxyGate refuses these on every route so that a request can't be matched as one path and served as another.</li>
+                            <li><strong>421 Misdirected Request</strong>: the browser reused a connection opened for another of your sites. Browsers retry automatically; if you see it in a script, open a new connection per host.</li>
+                            <li><strong>Handshake fails with a certificate error</strong>: the certificate was issued by a different CA, for example another ProxyGate install or a CA since rotated.</li>
+                        </ul>
+                    </div>
+                </div>
+                <div class="endpoint" id="logs">
+                    <div class="endpoint-header">
+                        <span class="endpoint-path">Reading the log</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <pre>msg="client certificate rejected" domain=app.example.com reason="no client certificate presented"
+msg="client certificate rejected" domain=app.example.com reason="certificate client_… (alice-iphone) does not open this route"
+msg="client certificate rejected" domain=app.example.com reason="certificate has been revoked"
+msg="closing connection: client certificate no longer accepted" reason="certificate has been revoked"</pre>
+                        <p><em>no client certificate presented</em> means the browser sent none: see <a href="#no-prompt">No certificate prompt</a>. The other reasons name the certificate, so you can fix its access or replace it.</p>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <footer class="site-footer">
+        <div class="site-footer-inner">
+            <span>ProxyGate · MIT License</span>
+            <div class="footer-links">
+                <a href="/" data-console-link>Admin UI</a>
+                <a href="client-certificates.html">Client certificates</a>
+                <a href="api.html">API reference</a>
+                <a href="https://github.com/gcis/proxygate" target="_blank" rel="noopener noreferrer">GitHub</a>
+            </div>
+        </div>
+    </footer>
+
+    <script src="docs.js?v=20261127"></script>
+</body>
+</html>

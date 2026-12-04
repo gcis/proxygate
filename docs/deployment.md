@@ -344,6 +344,28 @@ can stay in place.
 
 ---
 
+## Client certificates (mTLS)
+
+Everything about client certificates lives in `data/mtls/` next to the config:
+
+| File | Contents | Mode |
+|------|----------|------|
+| `ca.crt` | The client CA certificate (public) | 0644 |
+| `ca.key` | The CA private key: **secret** | 0600 |
+| `clients.json` | Every issued certificate: name, serial, which sites it opens, revocation | 0600 |
+
+The directory is kept at mode 0700. Client private keys are never stored.
+
+- **Back up `data/mtls/` with the rest of `data/`.** Losing `ca.key` means every device needs a new certificate. Losing `clients.json` makes ProxyGate refuse every certificate (it fails closed) until you issue new ones.
+- **If `ca.key` may have leaked,** use *Rotate CA* on the Client Certs page. It replaces the CA and revokes every certificate.
+- **Upgrading an install that already has a client CA:** CAs created before per-certificate access are not *restricted* (limited to client certificates and name-constrained), so the Mac and iPhone profile leaves them out, and Safari may then not offer the certificate. The Client Certs page flags this; rotate the CA once, then reissue certificates. Certificates issued before the upgrade keep opening every protected site until you change them with *Edit sites*.
+- **Rolling back** to a version without client certificates: older versions ignore `data/mtls/` and the `mtls` settings in the config, so routes that required a certificate become **public** again. Turn those routes off, or keep them unreachable, before rolling back.
+- **Unrecognised `mtls` values** in a hand-edited config (for example `"required"`) are treated as `"require"` and logged at startup, so a typo never leaves a route open.
+
+Setting up devices and troubleshooting: see the [client certificates guide](https://gcis.github.io/proxygate/client-certificates.html).
+
+---
+
 ## Production readiness checklist
 
 | Feature | Status | Notes |
@@ -363,3 +385,5 @@ can stay in place.
 | Stored credentials encrypted | ✅ | AES-256-GCM by default; key from `PROXYGATE_CONFIG_KEY` or `data/secret.key` |
 | Two-factor login, audit log | ❌ | On the roadmap in the security guide |
 | Automatic certificate renewal | ✅ | Daily check; renews 30 days before expiry with hot-reload |
+| Client certificates (mTLS) | ✅ | Built-in restricted CA; per-certificate site access; revocation cuts live connections. Back up `data/mtls/` |
+| Malformed-path protection | ✅ | `..`, `//`, encoded separators refused with 400 on every route |

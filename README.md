@@ -10,6 +10,9 @@ A self-hosted reverse proxy in one small binary. ProxyGate routes domains and pa
 
 Full docs: <https://gcis.github.io/proxygate/>
 
+- [Client certificates (mTLS) guide](https://gcis.github.io/proxygate/client-certificates.html): set up a device, install on each platform, troubleshooting
+- [Security](https://gcis.github.io/proxygate/security.html) · [API reference](https://gcis.github.io/proxygate/api.html) · [Deployment](docs/deployment.md)
+
 > **DISCLAIMER: This software is provided for educational and development purposes. It has not been through a formal security audit. Do not use in production environments without thorough review. See [Security Considerations](#security-considerations).**
 
 ## Features
@@ -140,7 +143,14 @@ The route editor shows which certificates open that site and offers **Issue a ce
 
 The ProxyGate CA is restricted: it can only sign client certificates and is name-constrained so it cannot vouch for any website. That is why the profile can safely install it as trusted. A CA created by an earlier version is not restricted; the Client Certs page says so and suggests rotating it.
 
-Routes must be served over HTTPS for client certificates to work; a route that requires one without TLS refuses every request. See the [security guide](https://gcis.github.io/proxygate/security.html#mtls).
+Routes must be served over HTTPS for client certificates to work; a route that requires one without TLS refuses every request.
+
+Common snags:
+- **No certificate prompt:** quit and reopen the browser.
+- **Safari keeps asking for your Mac password:** click **Always Allow**.
+- **"Untrusted":** expected for a private CA; the `.mobileconfig` fixes it on Apple devices.
+
+These and more are covered in the [client certificates guide](https://gcis.github.io/proxygate/client-certificates.html#troubleshooting). How the checks work is in the [security guide](https://gcis.github.io/proxygate/security.html#mtls).
 
 ## Architecture
 

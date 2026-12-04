@@ -1384,7 +1384,7 @@ function detectPlatform() {
 const PLATFORM_HELP = {
     mac: [
         'Download the .mobileconfig file and double-click it.',
-        'Open System Settings → General → Device Management (or "Profiles"), select "ProxyGate access", click Install and enter the password above.',
+        'Open System Settings → General → Device Management (on older macOS: Privacy & Security → Profiles), select "ProxyGate access", click Install and enter the password above.',
         'It installs the certificate and the ProxyGate CA. The CA can only vouch for client certificates, not websites, so trusting it is safe. Safari and Chrome then offer the certificate.',
         'Keychain Access may still show the certificate as "not verified" or "untrusted" if the CA is left out (see Certificate Authority below). That is cosmetic; what matters is that the browser offers it.',
         'The first time a site asks, macOS may ask for your Mac login password so Safari can use the key. Click "Always Allow", not "Allow". If it keeps asking: Keychain Access → login → My Certificates → expand the certificate → double-click its private key → Access Control → "Allow all applications to access this item" → Save Changes.',

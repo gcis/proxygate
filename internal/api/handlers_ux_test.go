@@ -284,7 +284,7 @@ func TestCreateDNSRecord_Validation(t *testing.T) {
 
 func TestDocsServed(t *testing.T) {
 	srv, _ := serverSetup(t, nil)
-	for _, p := range []string{"/docs/", "/docs/api.html", "/docs/security.html", "/docs/docs.css"} {
+	for _, p := range []string{"/docs/", "/docs/api.html", "/docs/security.html", "/docs/client-certificates.html", "/docs/docs.css"} {
 		if w := doReq(srv, http.MethodGet, p, nil); w.Code != http.StatusOK {
 			t.Errorf("%s: want 200, got %d", p, w.Code)
 		}

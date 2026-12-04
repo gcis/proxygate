@@ -19,6 +19,7 @@ import (
 	"github.com/gcis/proxygate/internal/certmanager"
 	"github.com/gcis/proxygate/internal/config"
 	"github.com/gcis/proxygate/internal/godaddy"
+	"github.com/gcis/proxygate/internal/mtls"
 	"github.com/gcis/proxygate/internal/proxy"
 )
 
@@ -39,6 +40,7 @@ type Server struct {
 	acmeClient    *acme.Client
 	godaddyClient *godaddy.Client
 	certMgr       *certmanager.Manager
+	mtls          *mtls.Manager
 	wsHub         *WSHub
 	logger        *slog.Logger
 	mux           *http.ServeMux
@@ -84,6 +86,7 @@ func NewServer(
 	s.loginLimiter = auth.NewLoginLimiter(loginMaxFailures, loginWindow)
 	s.hashSlots = make(chan struct{}, maxConcurrentHashes)
 	s.dnsPropagationWait = 30 * time.Second
+	s.initMTLS()
 
 	s.registerRoutes()
 
@@ -136,6 +139,15 @@ func (s *Server) registerRoutes() {
 
 	// Certificate status
 	s.mux.HandleFunc("GET /api/certs/status", s.handleCertsStatus)
+
+	// Mutual TLS: client CA and client certificates
+	s.mux.HandleFunc("GET /api/mtls", s.handleMTLSStatus)
+	s.mux.HandleFunc("PUT /api/mtls/config", s.handleUpdateMTLSConfig)
+	s.mux.HandleFunc("POST /api/mtls/ca", s.handleCreateMTLSCA)
+	s.mux.HandleFunc("POST /api/mtls/ca/rotate", s.handleRotateMTLSCA)
+	s.mux.HandleFunc("GET /api/mtls/ca.crt", s.handleDownloadMTLSCA)
+	s.mux.HandleFunc("POST /api/mtls/clients", s.handleIssueMTLSClient)
+	s.mux.HandleFunc("POST /api/mtls/clients/{id}/revoke", s.handleRevokeMTLSClient)
 
 	// Health check (for load balancers and k8s probes)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
@@ -420,19 +432,21 @@ func (s *Server) handleSecurityStatus(w http.ResponseWriter, r *http.Request) {
 // (e.g. cert_file) the client did not include. ID and timestamps are
 // accepted so a GET → edit → PUT round-trip works, but they are ignored.
 type routeInput struct {
-	ID         *string `json:"id"`
-	Name       *string `json:"name"`
-	Domain     *string `json:"domain"`
-	PathPrefix *string `json:"path_prefix"`
-	TargetHost *string `json:"target_host"`
-	TargetPort *int    `json:"target_port"`
-	TLSEnabled *bool   `json:"tls_enabled"`
-	CertFile   *string `json:"cert_file"`
-	KeyFile    *string `json:"key_file"`
-	AutoCert   *bool   `json:"auto_cert"`
-	Enabled    *bool   `json:"enabled"`
-	CreatedAt  *string `json:"created_at"`
-	UpdatedAt  *string `json:"updated_at"`
+	ID                 *string   `json:"id"`
+	Name               *string   `json:"name"`
+	Domain             *string   `json:"domain"`
+	PathPrefix         *string   `json:"path_prefix"`
+	TargetHost         *string   `json:"target_host"`
+	TargetPort         *int      `json:"target_port"`
+	TLSEnabled         *bool     `json:"tls_enabled"`
+	CertFile           *string   `json:"cert_file"`
+	KeyFile            *string   `json:"key_file"`
+	AutoCert           *bool     `json:"auto_cert"`
+	MTLS               *string   `json:"mtls"`
+	MTLSAllowedClients *[]string `json:"mtls_allowed_clients"`
+	Enabled            *bool     `json:"enabled"`
+	CreatedAt          *string   `json:"created_at"`
+	UpdatedAt          *string   `json:"updated_at"`
 }
 
 // apply validates in and merges it into r.
@@ -482,6 +496,32 @@ func (in routeInput) apply(r *config.ProxyRoute) error {
 	if in.Enabled != nil {
 		r.Enabled = *in.Enabled
 	}
+	if in.MTLS != nil {
+		mode, err := normalizeMTLSMode(*in.MTLS, true)
+		if err != nil {
+			return badRequest("%s", err.Error())
+		}
+		r.MTLS = mode
+	}
+	if in.MTLSAllowedClients != nil {
+		seen := map[string]bool{}
+		ids := []string{}
+		for _, raw := range *in.MTLSAllowedClients {
+			id := strings.TrimSpace(raw)
+			if id == "" || seen[id] {
+				continue
+			}
+			if !routeIDRe.MatchString(id) {
+				return badRequest("invalid client certificate id %q", raw)
+			}
+			seen[id] = true
+			ids = append(ids, id)
+		}
+		if len(ids) == 0 {
+			ids = nil
+		}
+		r.MTLSAllowedClients = ids
+	}
 	if in.TLSEnabled != nil {
 		r.TLSEnabled = *in.TLSEnabled
 	}
@@ -489,6 +529,29 @@ func (in routeInput) apply(r *config.ProxyRoute) error {
 	// listener that cannot complete a handshake, taking the site down.
 	if r.TLSEnabled && (r.CertFile == "" || r.KeyFile == "") {
 		return badRequest("TLS needs a certificate: request one on the Certificates page (TLS is switched on automatically once issued), or set cert_file and key_file")
+	}
+	return nil
+}
+
+// checkRouteMTLS validates the mTLS fields of a route update against the
+// client registry, and creates the client CA when a route starts requiring
+// certificates so the route is never left with nothing to trust.
+func (s *Server) checkRouteMTLS(in routeInput) error {
+	if in.MTLSAllowedClients != nil {
+		for _, raw := range *in.MTLSAllowedClients {
+			id := strings.TrimSpace(raw)
+			if id == "" {
+				continue
+			}
+			if _, ok := s.mtls.Client(id); !ok {
+				return badRequest("unknown client certificate %q", id)
+			}
+		}
+	}
+	if in.MTLS != nil && strings.EqualFold(strings.TrimSpace(*in.MTLS), config.MTLSRequire) {
+		if err := s.mtls.EnsureCA(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -519,6 +582,10 @@ func (s *Server) handleCreateRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		route.ID = *in.ID
+	}
+	if err := s.checkRouteMTLS(in); err != nil {
+		writeUpdateError(w, err)
+		return
 	}
 	if err := in.apply(&route); err != nil {
 		writeUpdateError(w, err)
@@ -554,6 +621,10 @@ func (s *Server) handleUpdateRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := s.checkRouteMTLS(in); err != nil {
+		writeUpdateError(w, err)
+		return
+	}
 	updated, err := s.configMgr.ModifyRoute(id, in.apply)
 	if err != nil {
 		writeUpdateError(w, err)

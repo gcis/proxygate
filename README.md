@@ -18,6 +18,7 @@ Full docs: <https://gcis.github.io/proxygate/>
 - **Routes, certificates and DNS in one UI** — add a route, request a certificate (the challenge TXT record is published for you), and create A/CNAME records without leaving the page
 - **Automatic renewal** — a daily check renews certificates with 30 days or fewer left and hot-reloads them without a restart (renewal needs GoDaddy credentials)
 - **Domain and path routing** — longest path prefix wins; WebSocket and server-sent events pass through; route changes apply live
+- **Client certificates (mTLS)** — require a client certificate globally or per route (even per path prefix), issue certificates from the UI as a password-protected `.p12` for browsers and phones, restrict a route to specific clients, revoke instantly; the backend receives the client identity in `X-Client-Cert-*` headers
 - **Small footprint** — one ~3.5 MB download, no Docker or database, one JSON config; about 14 MB of RAM with six routes on a small ARM edge device, with a small CPU footprint; starts in about 10 ms; binds ports 80/443 without root
 - **Locked-down admin** — password with a one-time setup code and `proxygate passwd` recovery, API tokens for scripts, localhost-only by default, network allowlist, GoDaddy credentials encrypted at rest by default
 - **Optional hardening** — HTTPS for the admin UI, refusing logins over plain HTTP, session lifetimes and strong password rules ([security guide](https://gcis.github.io/proxygate/security.html))
@@ -123,6 +124,16 @@ With GoDaddy configured, the entire certificate flow is automated:
 4. Click **Verify & Complete** → certificate is fetched and installed
 5. The proxy route is updated with TLS — all automatically
 
+### 5. Client Certificates (mTLS)
+
+1. Open **Client Certs**, enter a name (e.g. `alice-laptop`) and click **Issue Certificate**
+2. Download the `.p12` and note the password shown; ProxyGate does not keep the private key
+3. Import the `.p12` on the device (open it on macOS/iOS/Windows; Firefox and Android import it from their certificate settings)
+4. Require certificates for every route with **Default for routes → Require**, or for one route in **Proxy Routes → Edit → Client certificate (mTLS) → Required**, optionally ticking which certificates are allowed
+5. Revoke a certificate from the same page; it stops working on the next request
+
+Routes must be served over HTTPS for client certificates to work; a route that requires one without TLS refuses every request. See the [security guide](https://gcis.github.io/proxygate/security.html#mtls).
+
 ## Architecture
 
 ```
@@ -163,9 +174,14 @@ With GoDaddy configured, the entire certificate flow is automated:
       "target_host": "127.0.0.1",
       "target_port": 3000,
       "tls_enabled": false,
+      "mtls": "require",
+      "mtls_allowed_clients": ["client_3652acbc42f47867"],
       "enabled": true
     }
   ],
+  "mtls": {
+    "mode": "off"
+  },
   "godaddy": {
     "api_key": "",
     "api_secret": "",
@@ -304,6 +320,13 @@ All endpoints are prefixed with `/api` and, except the public `/api/auth/*` ones
 | DELETE | `/api/godaddy/domains/{d}/records/{type}/{name}` | Delete DNS record |
 | POST | `/api/godaddy/auto-dns` | Auto-create DNS record |
 | GET | `/api/certs/status` | Certificate expiry and renewal metrics |
+| GET | `/api/mtls` | mTLS default, client CA and issued client certificates |
+| PUT | `/api/mtls/config` | Set the mTLS default for routes (`off` / `require`) |
+| POST | `/api/mtls/clients` | Issue a client certificate (returns `.p12` + PEM once) |
+| POST | `/api/mtls/clients/{id}/revoke` | Revoke a client certificate |
+| POST | `/api/mtls/ca` | Create the client CA now |
+| GET | `/api/mtls/ca.crt` | Download the client CA certificate |
+| POST | `/api/mtls/ca/rotate` | Replace the client CA (revokes all client certificates) |
 | GET | `/ws` | WebSocket for live updates |
 
 ## License

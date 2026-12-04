@@ -4,6 +4,7 @@ package proxy
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"net"
@@ -29,6 +30,46 @@ type Engine struct {
 	httpsPort  int  // remembered so EnsureHTTPSStarted can bind the right port
 	logger     *slog.Logger
 	configMgr  *config.Manager
+
+	// Mutual TLS. mtlsGlobal is the global default; mtlsDomains holds the
+	// domains with at least one route requiring a client certificate, so the
+	// handshake only asks for one there (other sites get no browser prompt).
+	clientAuth  ClientAuthority
+	mtlsGlobal  config.MTLSConfig
+	mtlsDomains map[string]bool
+}
+
+// ClientAuthority supplies the trusted client CAs and decides whether a
+// presented client certificate is acceptable (signed, known, not revoked).
+type ClientAuthority interface {
+	Pool() *x509.CertPool
+	Authorize(cert *x509.Certificate) (ClientIdentity, error)
+}
+
+// ClientIdentity names an accepted client certificate.
+type ClientIdentity struct {
+	ID          string
+	Name        string
+	Serial      string
+	Fingerprint string
+}
+
+// Headers describing the verified client certificate, set on requests to
+// mTLS routes. Incoming copies are always removed so clients cannot forge them.
+const (
+	HeaderClientID          = "X-Client-Cert-Id"
+	HeaderClientCN          = "X-Client-Cert-Cn"
+	HeaderClientSerial      = "X-Client-Cert-Serial"
+	HeaderClientFingerprint = "X-Client-Cert-Fingerprint"
+)
+
+var clientCertHeaders = []string{HeaderClientID, HeaderClientCN, HeaderClientSerial, HeaderClientFingerprint}
+
+// SetClientAuth installs the authority used for mutual TLS.
+func (e *Engine) SetClientAuth(a ClientAuthority) {
+	e.mu.Lock()
+	e.clientAuth = a
+	e.mu.Unlock()
 }
 
 func NewEngine(cfgMgr *config.Manager, logger *slog.Logger) *Engine {
@@ -68,6 +109,14 @@ func (e *Engine) loadRoutes(cfg *config.Config) {
 		}
 	}
 	e.routes = newRoutes
+
+	e.mtlsGlobal = cfg.MTLS
+	e.mtlsDomains = make(map[string]bool)
+	for _, route := range newRoutes {
+		if route.MTLSRequired(cfg.MTLS) {
+			e.mtlsDomains[route.Domain] = true
+		}
+	}
 
 	// Load TLS certificates
 	newCerts := make(map[string]*tls.Certificate)
@@ -135,6 +184,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	e.mu.RLock()
 	route := e.matchRoute(host, r.URL.Path)
+	mtlsGlobal := e.mtlsGlobal
 	e.mu.RUnlock()
 
 	if route == nil {
@@ -148,6 +198,18 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		target := "https://" + r.Host + r.URL.RequestURI()
 		http.Redirect(w, r, target, http.StatusMovedPermanently)
 		return
+	}
+
+	var client *ClientIdentity
+	if route.MTLSRequired(mtlsGlobal) {
+		id, reason := e.authorizeClient(r, route)
+		if id == nil {
+			e.logger.Warn("client certificate rejected",
+				"domain", host, "path", r.URL.Path, "remote", r.RemoteAddr, "reason", reason)
+			http.Error(w, "403 Forbidden - "+reason, http.StatusForbidden)
+			return
+		}
+		client = id
 	}
 
 	targetURL := &url.URL{
@@ -167,6 +229,15 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	originalDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		originalDirector(req)
+		for _, h := range clientCertHeaders {
+			req.Header.Del(h)
+		}
+		if client != nil {
+			req.Header.Set(HeaderClientID, client.ID)
+			req.Header.Set(HeaderClientCN, client.Name)
+			req.Header.Set(HeaderClientSerial, client.Serial)
+			req.Header.Set(HeaderClientFingerprint, client.Fingerprint)
+		}
 		req.Header.Set("X-Forwarded-For", r.RemoteAddr)
 		req.Header.Set("X-Forwarded-Host", host)
 		req.Header.Set("X-Forwarded-Proto", r.URL.Scheme)
@@ -237,8 +308,73 @@ func (e *Engine) Start(cfg *config.Config) error {
 	return nil
 }
 
+// authorizeClient checks the client certificate on r for a route that
+// requires one. It returns the identity, or nil and a reason safe to show
+// the client.
+func (e *Engine) authorizeClient(r *http.Request, route *config.ProxyRoute) (*ClientIdentity, string) {
+	if r.TLS == nil {
+		return nil, "this route requires a client certificate, which needs HTTPS: enable TLS on the route"
+	}
+	e.mu.RLock()
+	ca := e.clientAuth
+	e.mu.RUnlock()
+	if ca == nil {
+		return nil, "client certificates are not available"
+	}
+	if len(r.TLS.PeerCertificates) == 0 {
+		return nil, "a client certificate is required"
+	}
+	id, err := ca.Authorize(r.TLS.PeerCertificates[0])
+	if err != nil {
+		return nil, "client certificate not accepted: " + err.Error()
+	}
+	if len(route.MTLSAllowedClients) > 0 {
+		allowed := false
+		for _, a := range route.MTLSAllowedClients {
+			if a == id.ID {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return nil, "this client certificate is not allowed on this route"
+		}
+	}
+	return &id, ""
+}
+
+// configForClient asks for a client certificate only on domains where a
+// route needs one. The certificate is verified against the client CA if
+// given; whether it is required is decided per route and path in ServeHTTP.
+func (e *Engine) configForClient(base *tls.Config) func(*tls.ClientHelloInfo) (*tls.Config, error) {
+	return func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		e.mu.RLock()
+		want := e.mtlsDomains[hello.ServerName]
+		ca := e.clientAuth
+		e.mu.RUnlock()
+		if !want || ca == nil {
+			return nil, nil
+		}
+		pool := ca.Pool()
+		if pool == nil {
+			return nil, nil // no CA yet: ServeHTTP rejects with a clear message
+		}
+		c := base.Clone()
+		c.GetConfigForClient = nil
+		c.ClientAuth = tls.VerifyClientCertIfGiven
+		c.ClientCAs = pool
+		return c, nil
+	}
+}
+
 // newTLSConfig builds the shared tls.Config used by the HTTPS listener.
 func (e *Engine) newTLSConfig() *tls.Config {
+	base := e.baseTLSConfig()
+	base.GetConfigForClient = e.configForClient(e.baseTLSConfig())
+	return base
+}
+
+func (e *Engine) baseTLSConfig() *tls.Config {
 	return &tls.Config{
 		GetCertificate: e.getCertificate,
 		MinVersion:     tls.VersionTLS12,
@@ -332,6 +468,7 @@ func (e *Engine) GetRouteStatus() []RouteStatus {
 			Route:   *route,
 			Active:  true,
 			HasCert: e.tlsCerts[route.Domain] != nil,
+			MTLS:    route.MTLSRequired(e.mtlsGlobal),
 		}
 		statuses = append(statuses, status)
 	}
@@ -343,4 +480,5 @@ type RouteStatus struct {
 	Route   config.ProxyRoute `json:"route"`
 	Active  bool              `json:"active"`
 	HasCert bool              `json:"has_cert"`
+	MTLS    bool              `json:"mtls"`
 }

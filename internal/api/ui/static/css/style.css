@@ -1414,3 +1414,66 @@ input[type="checkbox"] {
         grid-template-columns: 1fr;
     }
 }
+
+/* --- Client certificates (mTLS) --- */
+#page-mtls .auth-warning {
+    margin: 0 0 16px;
+}
+
+.issued-box {
+    margin-top: 20px;
+}
+
+.issued-box .code-block {
+    margin: 12px 0;
+}
+
+.issued-box .btn-group {
+    flex-wrap: wrap;
+}
+
+.install-help {
+    margin-top: 14px;
+    font-size: 0.84rem;
+    color: var(--text-secondary);
+}
+
+.install-help summary {
+    cursor: pointer;
+    color: var(--text-primary);
+}
+
+.install-help ul {
+    margin: 10px 0 0;
+    padding-left: 18px;
+    line-height: 1.6;
+}
+
+.install-help code,
+.field-hint code {
+    font-family: var(--font-mono);
+    font-size: 0.9em;
+    overflow-wrap: anywhere;
+}
+
+.client-allow {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px 12px;
+    margin: 0 0 16px;
+}
+
+.client-allow legend {
+    padding: 0 6px;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+}
+
+.client-allow-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 6px 16px;
+    margin-top: 10px;
+    max-height: 180px;
+    overflow-y: auto;
+}

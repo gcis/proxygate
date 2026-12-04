@@ -48,6 +48,8 @@
                 <a href="#upgrading">Upgrading</a>
             </div>
             <div class="api-nav-group">
+                <h3>Client certificates</h3>
+                <a href="#mtls">Mutual TLS</a>
                 <h3>Advanced settings</h3>
                 <a href="#advanced">The security section</a>
                 <a href="#admin-tls">admin_tls</a>
@@ -222,6 +224,19 @@ sudo -u proxygate proxygate passwd --config /opt/proxygate/data/proxygate.json -
                         <p>The <a href="https://github.com/gcis/proxygate/blob/main/docs/deployment.md#upgrading-to-the-version-with-admin-login">deployment guide</a> has the full upgrade and rollback steps.</p>
                     </div>
                 </div>
+            </section>
+
+            <section class="endpoint-group" id="mtls">
+                <h2>Mutual TLS for proxied sites</h2>
+                <p>Routes can require visitors to present a client certificate. Set the default on the <strong>Client Certs</strong> page and override it per route in the route editor. This protects the proxied sites, not the admin UI.</p>
+                <ul>
+                    <li><strong>What is checked.</strong> A certificate is accepted only if the current client CA signed it, it is within its validity period, it is listed in <code>data/mtls/clients.json</code> and it is not revoked. If that file is lost, every certificate is refused rather than accepted.</li>
+                    <li><strong>Where the decision is made.</strong> The TLS handshake asks for a certificate only on domains where at least one route requires one, so other sites do not trigger a browser prompt. Each request is then checked against its own route, so <code>app.example.com/admin</code> can require a certificate while <code>app.example.com/</code> stays public. On such a domain browsers may offer a certificate for every page, and visitors can decline.</li>
+                    <li><strong>HTTPS is required.</strong> A route that requires a certificate but has no TLS refuses every request with <code>403</code> instead of letting it through. The Client Certs page lists any such routes.</li>
+                    <li><strong>Identity headers.</strong> The backend receives <code>X-Client-Cert-Id</code>, <code>-Cn</code>, <code>-Serial</code> and <code>-Fingerprint</code>. ProxyGate strips any copies sent by clients on every route, so a backend can trust them as long as it only accepts traffic from ProxyGate.</li>
+                    <li><strong>Keys.</strong> Client private keys are generated on the server, returned once and never stored. The CA key is <code>data/mtls/ca.key</code> (mode 0600): anyone who holds it can mint certificates. Back it up with the rest of <code>data/</code>, and if it may have leaked, use <em>Rotate CA</em>. Rotating revokes every certificate issued so far.</li>
+                    <li><strong>Revocation</strong> is enforced by ProxyGate itself on every request. No CRL or OCSP is published, so other servers that trust the downloaded CA certificate will not see revocations.</li>
+                </ul>
             </section>
 
             <section class="endpoint-group" id="advanced">

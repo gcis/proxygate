@@ -27,6 +27,12 @@ type ProxyRoute struct {
 	CertFile    string `json:"cert_file,omitempty"`
 	KeyFile     string `json:"key_file,omitempty"`
 	AutoCert    bool   `json:"auto_cert"`
+	// MTLS overrides the global client certificate setting for this route:
+	// "" inherits Config.MTLS.Mode, "off" or "require" override it.
+	MTLS string `json:"mtls,omitempty"`
+	// MTLSAllowedClients, when non-empty, limits a route that requires mTLS
+	// to these client certificate IDs. Empty accepts any valid client.
+	MTLSAllowedClients []string `json:"mtls_allowed_clients,omitempty"`
 	Enabled     bool   `json:"enabled"`
 	CreatedAt   string `json:"created_at"`
 	UpdatedAt   string `json:"updated_at"`
@@ -53,11 +59,37 @@ type ServerConfig struct {
 	AllowedNetworks []string `json:"allowed_networks"`
 }
 
+// MTLS modes, used both globally and per route ("" on a route inherits).
+const (
+	MTLSOff     = "off"
+	MTLSRequire = "require"
+)
+
+// MTLSConfig is the global client certificate (mutual TLS) setting.
+type MTLSConfig struct {
+	// Mode is the default for routes that do not set their own:
+	// "off" (or empty) or "require".
+	Mode string `json:"mode,omitempty"`
+}
+
+// MTLSRequired reports whether the route requires a client certificate,
+// taking the global default into account.
+func (r ProxyRoute) MTLSRequired(global MTLSConfig) bool {
+	switch r.MTLS {
+	case MTLSRequire:
+		return true
+	case MTLSOff:
+		return false
+	}
+	return global.Mode == MTLSRequire
+}
+
 type Config struct {
 	Server   ServerConfig   `json:"server"`
 	Routes   []ProxyRoute   `json:"routes"`
 	GoDaddy  GoDaddyConfig  `json:"godaddy"`
 	ACME     ACMEConfig     `json:"acme"`
+	MTLS     MTLSConfig     `json:"mtls"`
 	Security SecurityConfig `json:"security"`
 }
 

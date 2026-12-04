@@ -1,0 +1,296 @@
+package api
+
+import (
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/gcis/proxygate/internal/config"
+	"github.com/gcis/proxygate/internal/mtls"
+	"github.com/gcis/proxygate/internal/proxy"
+)
+
+// mtlsAuthority adapts the mtls manager to the proxy engine's interface.
+type mtlsAuthority struct{ m *mtls.Manager }
+
+func (a mtlsAuthority) Pool() *x509.CertPool { return a.m.Pool() }
+
+func (a mtlsAuthority) Authorize(cert *x509.Certificate) (proxy.ClientIdentity, error) {
+	c, err := a.m.Authorize(cert)
+	if err != nil {
+		return proxy.ClientIdentity{}, err
+	}
+	return proxy.ClientIdentity{ID: c.ID, Name: c.Name, Serial: c.Serial, Fingerprint: c.Fingerprint}, nil
+}
+
+// initMTLS loads the client CA from data/mtls and hands it to the engine.
+func (s *Server) initMTLS() {
+	m, err := mtls.New(filepath.Join(s.dataDir, "mtls"))
+	if err != nil {
+		s.logger.Error("client CA state could not be loaded; routes requiring client certificates will reject every request",
+			"dir", m.Dir(), "error", err)
+	}
+	s.mtls = m
+	if s.engine != nil {
+		s.engine.SetClientAuth(mtlsAuthority{m})
+	}
+}
+
+// normalizeMTLSMode accepts the route-level values; "inherit" and "" mean
+// "use the global default".
+func normalizeMTLSMode(raw string, allowInherit bool) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", "inherit":
+		if allowInherit {
+			return "", nil
+		}
+		return config.MTLSOff, nil
+	case config.MTLSOff, config.MTLSRequire:
+		return v, nil
+	}
+	if allowInherit {
+		return "", fmt.Errorf(`mtls must be "inherit", "off" or "require"`)
+	}
+	return "", fmt.Errorf(`mode must be "off" or "require"`)
+}
+
+type mtlsClientView struct {
+	mtls.Client
+	State string `json:"state"` // active, expired, revoked
+}
+
+func (s *Server) mtlsClientViews() []mtlsClientView {
+	now := time.Now()
+	clients := s.mtls.Clients()
+	out := make([]mtlsClientView, 0, len(clients))
+	for _, c := range clients {
+		state := "active"
+		switch {
+		case c.Revoked:
+			state = "revoked"
+		case c.Expired(now):
+			state = "expired"
+		}
+		out = append(out, mtlsClientView{Client: c, State: state})
+	}
+	return out
+}
+
+// mtlsCoverage lists, for the given global mode, which enabled routes
+// require a client certificate and which of those cannot be reached because
+// they are not served over HTTPS.
+func mtlsCoverage(cfg *config.Config) (protected, httpOnly []string) {
+	for _, r := range cfg.Routes {
+		if !r.Enabled || !r.MTLSRequired(cfg.MTLS) {
+			continue
+		}
+		label := r.Domain + r.PathPrefix
+		protected = append(protected, label)
+		if !r.TLSEnabled {
+			httpOnly = append(httpOnly, label)
+		}
+	}
+	return protected, httpOnly
+}
+
+func (s *Server) handleMTLSStatus(w http.ResponseWriter, r *http.Request) {
+	cfg := s.configMgr.Get()
+	mode := cfg.MTLS.Mode
+	if mode == "" {
+		mode = config.MTLSOff
+	}
+	protected, httpOnly := mtlsCoverage(cfg)
+	resp := map[string]interface{}{
+		"mode":             mode,
+		"ca":               s.mtls.CAInfo(),
+		"clients":          s.mtlsClientViews(),
+		"protected_routes": nonNil(protected),
+		"http_only_routes": nonNil(httpOnly),
+	}
+	if err := s.mtls.LoadError(); err != nil {
+		resp["error"] = err.Error()
+	}
+	jsonResponse(w, http.StatusOK, resp)
+}
+
+func nonNil(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
+}
+
+func (s *Server) handleUpdateMTLSConfig(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		jsonError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	mode, err := normalizeMTLSMode(req.Mode, false)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if mode == config.MTLSRequire {
+		// Requiring certificates before a CA exists would lock everyone out
+		// with no way to issue one, so create it now.
+		if err := s.mtls.EnsureCA(); err != nil {
+			jsonError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if err := s.configMgr.Update(func(cfg *config.Config) {
+		cfg.MTLS.Mode = mode
+	}); err != nil {
+		jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	protected, httpOnly := mtlsCoverage(s.configMgr.Get())
+	s.wsHub.Broadcast(WSMessage{Type: "mtls_changed", Payload: map[string]string{"mode": mode}})
+	jsonResponse(w, http.StatusOK, map[string]interface{}{
+		"status":           "updated",
+		"mode":             mode,
+		"protected_routes": nonNil(protected),
+		"http_only_routes": nonNil(httpOnly),
+	})
+}
+
+func (s *Server) handleCreateMTLSCA(w http.ResponseWriter, r *http.Request) {
+	if err := s.mtls.EnsureCA(); err != nil {
+		writeMTLSError(w, err)
+		return
+	}
+	jsonResponse(w, http.StatusOK, map[string]interface{}{"status": "ok", "ca": s.mtls.CAInfo()})
+}
+
+func (s *Server) handleRotateMTLSCA(w http.ResponseWriter, r *http.Request) {
+	if err := s.mtls.RotateCA(); err != nil {
+		writeMTLSError(w, err)
+		return
+	}
+	s.logger.Warn("client CA rotated; every previously issued client certificate is revoked")
+	s.wsHub.Broadcast(WSMessage{Type: "mtls_changed", Payload: map[string]string{"event": "ca_rotated"}})
+	jsonResponse(w, http.StatusOK, map[string]interface{}{"status": "rotated", "ca": s.mtls.CAInfo()})
+}
+
+func (s *Server) handleDownloadMTLSCA(w http.ResponseWriter, r *http.Request) {
+	data := s.mtls.CAPEM()
+	if len(data) == 0 {
+		jsonError(w, http.StatusNotFound, mtls.ErrNoCA.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-pem-file")
+	w.Header().Set("Content-Disposition", `attachment; filename="proxygate-client-ca.crt"`)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Write(data)
+}
+
+func (s *Server) handleIssueMTLSClient(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name         string `json:"name"`
+		ValidityDays int    `json:"validity_days"`
+		Password     string `json:"password"`
+		Legacy       bool   `json:"legacy"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		jsonError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	maxDays := int(mtls.MaxClientValidity.Hours() / 24)
+	if req.ValidityDays < 0 || req.ValidityDays > maxDays {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf("validity_days must be between 1 and %d", maxDays))
+		return
+	}
+	if len(req.Password) > 128 {
+		jsonError(w, http.StatusBadRequest, "password is too long")
+		return
+	}
+	password := req.Password
+	if password == "" {
+		var err error
+		if password, err = generatePassword(); err != nil {
+			jsonError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	iss, err := s.mtls.Issue(req.Name, time.Duration(req.ValidityDays)*24*time.Hour)
+	if err != nil {
+		writeMTLSError(w, err)
+		return
+	}
+	p12, err := s.mtls.PKCS12(iss, password, req.Legacy)
+	if err != nil {
+		// The certificate is registered but unusable without its key: revoke it.
+		_, _ = s.mtls.Revoke(iss.Client.ID)
+		jsonError(w, http.StatusInternalServerError, "building .p12 bundle: "+err.Error())
+		return
+	}
+
+	s.logger.Info("client certificate issued", "id", iss.Client.ID, "name", iss.Client.Name, "expires", iss.Client.NotAfter)
+	s.wsHub.Broadcast(WSMessage{Type: "mtls_changed", Payload: map[string]string{"event": "client_issued", "id": iss.Client.ID}})
+
+	// The private key exists only in this response.
+	w.Header().Set("Cache-Control", "no-store")
+	jsonResponse(w, http.StatusCreated, map[string]interface{}{
+		"client":   mtlsClientView{Client: iss.Client, State: "active"},
+		"password": password,
+		"p12":      base64.StdEncoding.EncodeToString(p12),
+		"cert_pem": string(iss.CertPEM),
+		"key_pem":  string(iss.KeyPEM),
+		"ca_pem":   string(s.mtls.CAPEM()),
+	})
+}
+
+func (s *Server) handleRevokeMTLSClient(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	c, err := s.mtls.Revoke(id)
+	if err != nil {
+		writeMTLSError(w, err)
+		return
+	}
+	s.logger.Info("client certificate revoked", "id", c.ID, "name", c.Name)
+	s.wsHub.Broadcast(WSMessage{Type: "mtls_changed", Payload: map[string]string{"event": "client_revoked", "id": c.ID}})
+	jsonResponse(w, http.StatusOK, map[string]interface{}{"status": "revoked", "client": mtlsClientView{Client: c, State: "revoked"}})
+}
+
+func writeMTLSError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, mtls.ErrNotFound):
+		jsonError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, mtls.ErrUnavailable):
+		jsonError(w, http.StatusServiceUnavailable, err.Error())
+	case errors.As(err, new(mtls.InvalidError)):
+		jsonError(w, http.StatusBadRequest, err.Error())
+	default:
+		jsonError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+// generatePassword returns a readable random password (about 80 bits) in
+// groups of four, avoiding look-alike characters.
+func generatePassword() (string, error) {
+	const alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
+	var b strings.Builder
+	for i := 0; i < 16; i++ {
+		if i > 0 && i%4 == 0 {
+			b.WriteByte('-')
+		}
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+		if err != nil {
+			return "", err
+		}
+		b.WriteByte(alphabet[n.Int64()])
+	}
+	return b.String(), nil
+}

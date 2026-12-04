@@ -17,6 +17,7 @@
             <nav class="site-nav" aria-label="Site">
                 <a href="./">Overview</a>
                 <a href="./#quickstart">Quick start</a>
+                <a href="client-certificates.html">Client certificates</a>
                 <a href="security.html">Security</a>
                 <a href="api.html" class="active" aria-current="page">API reference</a>
                 <a class="gh-btn" href="https://github.com/gcis/proxygate" aria-label="ProxyGate on GitHub"><span class="gh-prompt" aria-hidden="true">$</span>github<span class="gh-arrow" aria-hidden="true">↗</span></a>
@@ -60,6 +61,15 @@
                 <a href="#acme-challenges">GET /api/acme/challenges</a>
                 <a href="#acme-config">PUT /api/acme/config</a>
                 <a href="#certs-status">GET /api/certs/status</a>
+            </div>
+            <div class="api-nav-group">
+                <h3>Client Certificates</h3>
+                <a href="#mtls">GET /api/mtls</a>
+                <a href="#mtls-config">PUT /api/mtls/config</a>
+                <a href="#mtls-issue">POST /api/mtls/clients</a>
+                <a href="#mtls-access">PUT /api/mtls/clients/{id}/access</a>
+                <a href="#mtls-revoke">POST /api/mtls/clients/{id}/revoke</a>
+                <a href="#mtls-ca">CA: create, download, rotate</a>
             </div>
             <div class="api-nav-group">
                 <h3>GoDaddy DNS</h3>
@@ -243,7 +253,7 @@
             <!-- Proxy Routes -->
             <section class="endpoint-group" id="routes">
                 <h2>Proxy Routes</h2>
-                <p>Manage domain and optional path-prefix routes. Duplicate domain + path-prefix combinations return <code>409 Conflict</code>.</p>
+                <p>Manage domain and optional path-prefix routes. Duplicate domain + path-prefix combinations (compared ignoring case) return <code>409 Conflict</code>. A prefix matches on whole path segments and ignores case: <code>/api</code> covers <code>/api</code>, <code>/api/x</code> and <code>/API</code>, but not <code>/apiv2</code>. The proxy answers <code>400</code> to request paths containing <code>.</code> or <code>..</code> segments, <code>//</code>, a backslash, or an encoded dot, slash, backslash or NUL, because backends would resolve those differently from the route match.</p>
 
                 <div class="endpoint">
                     <div class="endpoint-header">
@@ -268,9 +278,10 @@
   <span class="key">"target_host"</span>: <span class="str">"127.0.0.1"</span>,
   <span class="key">"target_port"</span>: <span class="num">8080</span>,
   <span class="key">"tls_enabled"</span>: <span class="bool">false</span>,
+  <span class="key">"mtls"</span>: <span class="str">"require"</span>,
   <span class="key">"enabled"</span>: <span class="bool">true</span>
 }</pre>
-                        <p><code>domain</code>, <code>target_host</code> and <code>target_port</code> are required; <code>id</code> is generated unless you supply one. <code>domain</code> is lowercased; <code>target_host</code> is a hostname or IP (IPv6 with or without brackets). <code>path_prefix</code> is optional and must start with <code>/</code>. <code>enabled</code> defaults to <code>true</code>. <code>tls_enabled</code> requires <code>cert_file</code> and <code>key_file</code> — normally set for you by <code>/api/acme/complete</code>. Returns <code>201</code> with the stored route including its <code>id</code>.</p>
+                        <p><code>domain</code>, <code>target_host</code> and <code>target_port</code> are required; <code>id</code> is generated unless you supply one. <code>domain</code> is lowercased; <code>target_host</code> is a hostname or IP (IPv6 with or without brackets). <code>path_prefix</code> is optional and must start with <code>/</code>. <code>enabled</code> defaults to <code>true</code>. <code>tls_enabled</code> requires <code>cert_file</code> and <code>key_file</code> — normally set for you by <code>/api/acme/complete</code>. <code>mtls</code> is <code>"inherit"</code> or <code>""</code> (use the global default), <code>"require"</code> or <code>"off"</code>; routes that inherit omit the field when read back. Which certificates open a route is set on the certificates; see <a href="#mtls">Client Certificates</a>. Returns <code>201</code> with the stored route including its <code>id</code>.</p>
                     </div>
                 </div>
 
@@ -322,7 +333,109 @@
                         <span class="endpoint-desc">List enabled routes and whether a certificate is loaded</span>
                     </div>
                     <div class="endpoint-details">
-                        <p>Response: <code>{ "routes": [{ "domain", "route", "active", "has_cert" }], "timestamp" }</code>, built from what the proxy is currently serving.</p>
+                        <p>Response: <code>{ "routes": [{ "domain", "route", "active", "has_cert", "mtls" }], "timestamp" }</code>, built from what the proxy is currently serving.</p>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Client certificates (mTLS) -->
+            <section class="endpoint-group" id="mtls">
+                <h2>Client Certificates (mTLS)</h2>
+                <p>ProxyGate runs its own client certificate authority. A route that requires mutual TLS only forwards requests presenting an active certificate issued here <em>that opens that route</em>: each certificate opens either the routes chosen for it or, with <code>all_routes</code>, every route that requires a certificate. Other requests get <code>403</code>. The backend receives the client's identity in <code>X-Client-Cert-Id</code>, <code>X-Client-Cert-Cn</code>, <code>X-Client-Cert-Serial</code> and <code>X-Client-Cert-Fingerprint</code>. Any copies of these headers sent by the client are removed on every route, in any spelling a backend could read as them (case, <code>_</code> for <code>-</code>), and they cannot be stripped by listing them in <code>Connection</code>. A visitor who is refused gets a plain <code>403</code>; the reason is only logged. A request whose <code>Host</code> differs from the TLS server name gets <code>421</code>, so browsers retry on a connection of their own.</p>
+
+                <div class="endpoint">
+                    <div class="endpoint-header">
+                        <span class="method get">GET</span>
+                        <span class="endpoint-path">/api/mtls</span>
+                        <span class="endpoint-desc">Global mode, CA details and issued certificates</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>Response: <code>{ "mode", "ca": { "subject", "fingerprint", "not_before", "not_after" } | null, "clients": [{ "id", "name", "serial", "fingerprint", "not_after", "state", "all_routes", "routes", … }], "routes": [{ "id", "label", "url", "tls", "protected", "opened_by" }], "protected_routes", "http_only_routes", "error"? }</code>. <code>state</code> is <code>active</code>, <code>expired</code> or <code>revoked</code>. <code>ca.restricted</code> is true for CAs created with a client-only EKU and name constraints that stop them vouching for websites or email addresses; only such a CA is included in the Apple profile. <code>routes</code> lists every enabled route, whether it requires a certificate, and the IDs of active certificates that open it; a protected route with an empty <code>opened_by</code> admits nobody. <code>http_only_routes</code> lists routes that require a certificate but are not served over HTTPS, so they refuse every request. <code>error</code> is present when the CA files could not be loaded; the mTLS write endpoints then answer <code>503</code>.</p>
+                    </div>
+                </div>
+
+                <div class="endpoint" id="mtls-config">
+                    <div class="endpoint-header">
+                        <span class="method put">PUT</span>
+                        <span class="endpoint-path">/api/mtls/config</span>
+                        <span class="endpoint-desc">Set the default for routes</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <pre>{ <span class="key">"mode"</span>: <span class="str">"require"</span> }</pre>
+                        <p><code>"off"</code> or <code>"require"</code>. Applies immediately to every route whose own <code>mtls</code> is <code>inherit</code>. Requiring creates the CA if needed.</p>
+                    </div>
+                </div>
+
+                <div class="endpoint" id="mtls-issue">
+                    <div class="endpoint-header">
+                        <span class="method post">POST</span>
+                        <span class="endpoint-path">/api/mtls/clients</span>
+                        <span class="endpoint-desc">Issue a client certificate</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <pre>{
+  <span class="key">"name"</span>: <span class="str">"alice-laptop"</span>,
+  <span class="key">"validity_days"</span>: <span class="num">365</span>,
+  <span class="key">"routes"</span>: [<span class="str">"route_1"</span>, <span class="str">"route_2"</span>],
+  <span class="key">"all_routes"</span>: <span class="bool">false</span>,
+  <span class="key">"password"</span>: <span class="str">""</span>,
+  <span class="key">"encryption"</span>: <span class="str">"compatible"</span>
+}</pre>
+                        <p><code>name</code> (1–64 printable characters) becomes the certificate's common name. <code>validity_days</code> is 1–1825; 0 or omitted means 365. Give the route IDs the certificate opens in <code>routes</code>, or set <code>all_routes</code> to open every route that requires a certificate (now or later); one of the two is required. An empty <code>password</code> generates 20 letters and digits; a chosen password must be at least 12 characters. <code>encryption</code> is <code>"compatible"</code> (default: 3DES, accepted by every key store) or <code>"modern"</code> (AES-256, rejected by Android and older Apple and Windows versions with a misleading "wrong password"). With <code>security.require_secure_login</code> on, this endpoint answers <code>403</code> over plain HTTP from another machine, because the response carries a private key.</p>
+                        <p>Response <code>201</code>: <code>{ "client", "password", "p12" (base64), "mobileconfig" (base64), "cert_pem", "key_pem", "ca_pem" }</code>. <code>mobileconfig</code> is an Apple configuration profile for macOS, iOS and iPadOS that installs the certificate and, if the CA is restricted, the CA as trusted, so browsers offer the certificate; the installer asks for the password. <strong>The private key is only in this response</strong>: ProxyGate does not store it.</p>
+                        <pre>curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"ci-runner","routes":["route_1"]}' http://127.0.0.1:9090/api/mtls/clients > issued.json
+jq -r .cert_pem issued.json > client.crt
+jq -r .key_pem  issued.json > client.key
+curl --cert client.crt --key client.key https://app.example.com/</pre>
+                    </div>
+                </div>
+
+                <div class="endpoint" id="mtls-access">
+                    <div class="endpoint-header">
+                        <span class="method put">PUT</span>
+                        <span class="endpoint-path">/api/mtls/clients/<span class="param">{id}</span>/access</span>
+                        <span class="endpoint-desc">Change which routes a certificate opens</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <pre>{ <span class="key">"routes"</span>: [<span class="str">"route_1"</span>], <span class="key">"all_routes"</span>: <span class="bool">false</span> }</pre>
+                        <p>Same rules as when issuing. Takes effect at once; open connections from this certificate to routes it no longer opens are closed. Deleting a route removes it from every certificate.</p>
+                    </div>
+                </div>
+
+                <div class="endpoint" id="mtls-revoke">
+                    <div class="endpoint-header">
+                        <span class="method post">POST</span>
+                        <span class="endpoint-path">/api/mtls/clients/<span class="param">{id}</span>/revoke</span>
+                        <span class="endpoint-desc">Revoke a client certificate</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>Takes effect at once: new requests are refused and requests or WebSocket connections already in progress with that certificate are closed. Revocation cannot be undone; issue a new certificate if the device needs access again.</p>
+                    </div>
+                </div>
+
+                <div class="endpoint" id="mtls-ca">
+                    <div class="endpoint-header">
+                        <span class="method post">POST</span>
+                        <span class="endpoint-path">/api/mtls/ca</span>
+                        <span class="endpoint-desc">Create the CA now (it is otherwise created on first use)</span>
+                    </div>
+                </div>
+                <div class="endpoint">
+                    <div class="endpoint-header">
+                        <span class="method get">GET</span>
+                        <span class="endpoint-path">/api/mtls/ca.crt</span>
+                        <span class="endpoint-desc">Download the CA certificate (PEM)</span>
+                    </div>
+                </div>
+                <div class="endpoint">
+                    <div class="endpoint-header">
+                        <span class="method post">POST</span>
+                        <span class="endpoint-path">/api/mtls/ca/rotate</span>
+                        <span class="endpoint-desc">Replace the CA</span>
+                    </div>
+                    <div class="endpoint-details">
+                        <p>Creates a new CA and revokes every certificate issued so far, closing their open connections; issue new ones afterwards. Devices that installed an Apple profile keep the old CA until the profile is removed. New CAs are restricted (see <code>ca.restricted</code>), so rotating also upgrades a CA created by an earlier version. Use it if <code>data/mtls/ca.key</code> may have leaked. The new CA is written before anything else changes; if ProxyGate stops halfway, the next start completes the switch.</p>
                     </div>
                 </div>
             </section>

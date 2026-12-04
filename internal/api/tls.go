@@ -8,15 +8,15 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
+
+	"github.com/gcis/proxygate/internal/mtls"
 )
 
 const (
@@ -47,16 +47,7 @@ func (s *Server) adminTLSConfig() (*tls.Config, string, error) {
 	return &tls.Config{
 		MinVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{cert},
-	}, colonHex(sum[:]), nil
-}
-
-func colonHex(b []byte) string {
-	h := strings.ToUpper(hex.EncodeToString(b))
-	parts := make([]string, 0, len(h)/2)
-	for i := 0; i < len(h); i += 2 {
-		parts = append(parts, h[i:i+2])
-	}
-	return strings.Join(parts, ":")
+	}, mtls.ColonHex(sum[:]), nil
 }
 
 // ensureSelfSigned keeps a valid self-signed certificate at certFile. It is

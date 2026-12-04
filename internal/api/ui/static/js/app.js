@@ -20,6 +20,12 @@ let dnsRecordSearch = '';
 
 let confirmResolver = null;
 
+// Mutual TLS state. issuedBundle holds the one-time downloads of the most
+// recently issued client certificate; it is never persisted.
+let mtlsState = { mode: 'off', ca: null, clients: [], protected_routes: [], http_only_routes: [] };
+let clientFilter = 'active';
+let issuedBundle = null;
+
 // Authentication state. The app only loads data once signed in.
 let authenticated = false;
 let appStarted = false;
@@ -28,6 +34,7 @@ const PAGE_TITLES = {
     dashboard: 'Dashboard',
     routes: 'Proxy Routes',
     certificates: 'Certificates',
+    mtls: 'Client Certificates',
     dns: 'DNS Management',
     settings: 'Settings',
 };
@@ -78,6 +85,7 @@ const FORM_FIELDS = {
     server: ['httpPort', 'httpsPort', 'adminPort', 'adminHost', 'allowedNetworks'],
     acme: ['acmeEmail', 'acmeStaging'],
     godaddy: ['gdApiKey', 'gdApiSecret', 'gdBaseUrl'],
+    mtls: ['mtlsGlobalMode'],
 };
 
 function setField(id, prop, value) {
@@ -175,6 +183,10 @@ function describeEvent(msg) {
             return `${p.domain || ''}: ${p.type || ''} ${p.name || ''} deleted`;
         case 'auto_dns_created':
             return `${p.subdomain || ''}.${p.domain || ''} (${p.type || 'A'})`;
+        case 'mtls_changed':
+            return p.mode
+                ? `Client certificate default: ${p.mode}`
+                : (p.event || 'changed').replace(/_/g, ' ').replace(/^client/, 'client certificate');
         default:
             return typeof msg.payload === 'string' ? msg.payload : JSON.stringify(p).slice(0, 120);
     }
@@ -188,11 +200,13 @@ function handleWSMessage(msg) {
             loadConfig();
             loadRoutes();
             loadSecurityStatus();
+            loadMTLS();
             break;
         case 'route_added':
         case 'route_updated':
         case 'route_deleted':
             loadRoutes();
+            loadMTLS();
             break;
         case 'cert_obtained':
             showToast(`Certificate issued for ${msg.payload?.domain || 'domain'}`, 'success');
@@ -209,6 +223,9 @@ function handleWSMessage(msg) {
         case 'dns_record_deleted':
         case 'auto_dns_created':
             if (selectedDomain) loadDNSRecords(selectedDomain);
+            break;
+        case 'mtls_changed':
+            loadMTLS();
             break;
     }
 }
@@ -724,6 +741,23 @@ function renderRoutes() {
                 r.tls_enabled ? (r.auto_cert ? 'TLS Auto-Cert' : 'TLS Enabled') : 'HTTP Only',
             ),
         );
+        if (routeRequiresMTLS(r)) {
+            metaLine.appendChild(el('span', { className: 'meta-sep', 'aria-hidden': 'true' }, '·'));
+            const n = clientsOpening(r.id).length;
+            const label = `mTLS · ${n} cert${n === 1 ? '' : 's'}`;
+            metaLine.appendChild(
+                el(
+                    'span',
+                    {
+                        className: `state-text ${r.tls_enabled ? 'state-ok' : 'state-err'}`,
+                        title: r.tls_enabled
+                            ? 'Requires a client certificate'
+                            : 'Requires a client certificate, but the route is HTTP only: every request is refused until TLS is on',
+                    },
+                    r.tls_enabled ? label : `${label} (needs TLS)`,
+                ),
+            );
+        }
         main.appendChild(metaLine);
         row.appendChild(main);
 
@@ -822,6 +856,7 @@ function showAddRouteModal() {
     document.getElementById('routeTargetPort').value = '';
     document.getElementById('routeEnabled').checked = true;
     configureRouteTLSControl(null);
+    configureRouteMTLSControl(null);
     document.getElementById('addRouteModal').classList.remove('hidden');
     document.getElementById('routeDomain').focus();
 }
@@ -840,6 +875,7 @@ function editRoute(id) {
     document.getElementById('routeTargetPort').value = route.target_port;
     document.getElementById('routeEnabled').checked = Boolean(route.enabled);
     configureRouteTLSControl(route);
+    configureRouteMTLSControl(route);
     document.getElementById('addRouteModal').classList.remove('hidden');
     document.getElementById('routeName').focus();
 }
@@ -858,6 +894,7 @@ async function saveRoute(event) {
         target_port: parseInt(document.getElementById('routeTargetPort').value, 10),
         enabled: document.getElementById('routeEnabled').checked,
         tls_enabled: document.getElementById('routeTLS').checked,
+        mtls: document.getElementById('routeMTLS').value || 'inherit',
     };
 
     setRouteFormError('');
@@ -904,6 +941,580 @@ async function deleteRoute(id) {
         await api('DELETE', `/routes/${encodeURIComponent(id)}`);
         showToast(`Deleted route ${label}`, 'success');
         loadRoutes();
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+// --- Mutual TLS (client certificates) ---
+//
+// Model: a client certificate is a key for one device or person, and it
+// opens the sites chosen for it (or every protected site). A site asks for a
+// certificate only once it is "protected" (requires one).
+
+function globalMTLSMode() {
+    return (config && config.mtls && config.mtls.mode) || mtlsState.mode || 'off';
+}
+
+function routeRequiresMTLS(r) {
+    if (r.mtls === 'require') return true;
+    if (r.mtls === 'off') return false;
+    return globalMTLSMode() === 'require';
+}
+
+function mtlsRoute(id) {
+    return (mtlsState.routes || []).find((r) => r.id === id);
+}
+
+function activeClients() {
+    return (mtlsState.clients || []).filter((c) => c.state === 'active');
+}
+
+function clientsOpening(routeId) {
+    return activeClients().filter((c) => c.all_routes || (c.routes || []).includes(routeId));
+}
+
+// Describes what a certificate opens, e.g. "All protected sites" or
+// "casa.gcsm.io, mio-status.gcsm.io".
+function describeAccess(c) {
+    if (c.all_routes) return 'All protected sites';
+    const labels = (c.routes || []).map((id) => mtlsRoute(id)?.label || `${id} (deleted)`);
+    return labels.length ? labels.join(', ') : 'No sites';
+}
+
+function siteBadge(r) {
+    if (!r.tls) return { text: 'HTTP only: needs TLS first', cls: 'state-err' };
+    if (r.protected) return { text: 'protected', cls: 'state-ok' };
+    return { text: 'not protected yet', cls: 'state-warn' };
+}
+
+// Renders the "which sites" picker into container. scopeName is the radio
+// group name; selected is a Set of route IDs.
+function renderSitePicker(container, scopeName, all, selected) {
+    document.querySelectorAll(`input[name="${scopeName}"]`).forEach((r) => {
+        r.checked = r.value === (all ? 'all' : 'some');
+    });
+    container.textContent = '';
+    const routesList = mtlsState.routes || [];
+    if (routesList.length === 0) {
+        container.appendChild(el('p', { className: 'field-hint' }, 'No enabled sites yet. Add a route first.'));
+    }
+    for (const r of routesList) {
+        const label = el('label', { className: 'checkbox-label site-item' });
+        const box = el('input', { type: 'checkbox', value: r.id });
+        box.checked = selected.has(r.id);
+        label.appendChild(box);
+        label.appendChild(el('span', { className: 'site-name' }, r.label));
+        const b = siteBadge(r);
+        label.appendChild(el('span', { className: `state-text site-badge ${b.cls}` }, b.text));
+        container.appendChild(label);
+    }
+    syncSitePicker(container, scopeName);
+}
+
+function syncSitePicker(container, scopeName) {
+    const all = document.querySelector(`input[name="${scopeName}"]:checked`)?.value === 'all';
+    container.classList.toggle('disabled', all);
+    container.querySelectorAll('input[type="checkbox"]').forEach((b) => {
+        b.disabled = all;
+    });
+}
+
+function readSitePicker(container, scopeName) {
+    const all = document.querySelector(`input[name="${scopeName}"]:checked`)?.value === 'all';
+    const routes = all
+        ? []
+        : Array.from(container.querySelectorAll('input[type="checkbox"]:checked')).map((b) => b.value);
+    return { all_routes: all, routes };
+}
+
+// Route editor: which certificates open this route (edited on the
+// certificate, shown here so both sides tell the same story).
+function updateRouteMTLSHint() {
+    const select = document.getElementById('routeMTLS');
+    const hint = document.getElementById('routeMTLSHint');
+    const box = document.getElementById('routeMTLSAccess');
+    if (!select || !hint || !box) return;
+    const effective = select.value === 'require' || (select.value === '' && globalMTLSMode() === 'require');
+    select.options[0].textContent = `Use default (currently ${globalMTLSMode() === 'require' ? 'required' : 'off'})`;
+    const tls = document.getElementById('routeTLS').checked;
+    if (!effective) {
+        hint.textContent = 'Anyone who can reach the site can use it.';
+    } else if (!tls) {
+        hint.textContent = 'Client certificates need HTTPS. Until TLS is on for this site, every request is refused with 403.';
+    } else {
+        hint.textContent = 'Visitors must present a client certificate that opens this site.';
+    }
+
+    box.textContent = '';
+    box.classList.toggle('hidden', !effective);
+    if (!effective) return;
+    const id = document.getElementById('editRouteId').value;
+    if (!id) {
+        box.appendChild(el('p', { className: 'field-hint' }, 'After saving, issue a certificate for this site on the Client Certs page.'));
+        return;
+    }
+    const openers = clientsOpening(id);
+    box.appendChild(el('span', { className: 'route-access-label' }, 'Opened by'));
+    if (openers.length === 0) {
+        box.appendChild(el('p', { className: 'field-hint state-err' }, 'No certificate opens this site yet, so nobody can reach it once you save.'));
+    } else {
+        box.appendChild(el('p', { className: 'route-access-names' }, openers.map((c) => (c.all_routes ? `${c.name} (all sites)` : c.name)).join(', ')));
+    }
+    box.appendChild(
+        el(
+            'button',
+            { type: 'button', className: 'btn btn-secondary btn-sm', 'data-action': 'issue-for-route', 'data-id': id },
+            openers.length ? 'Issue another certificate for this site' : 'Issue a certificate for this site',
+        ),
+    );
+}
+
+function configureRouteMTLSControl(route) {
+    const select = document.getElementById('routeMTLS');
+    select.value = route && (route.mtls === 'require' || route.mtls === 'off') ? route.mtls : '';
+    updateRouteMTLSHint();
+}
+
+async function loadMTLS() {
+    try {
+        mtlsState = await api('GET', '/mtls');
+    } catch (e) {
+        showToast(`Failed to load client certificates: ${e.message}`, 'error');
+        return;
+    }
+    renderMTLS();
+    renderRoutes();
+    renderDashboardRoutes();
+    if (issuedBundle) renderNextSteps();
+}
+
+function renderMTLS() {
+    const errBox = document.getElementById('mtlsLoadError');
+    if (errBox) {
+        errBox.textContent = mtlsState.error ? `Client CA could not be loaded: ${mtlsState.error}` : '';
+        errBox.classList.toggle('hidden', !mtlsState.error);
+    }
+    if (!dirtyForms.has('mtls')) setField('mtlsGlobalMode', 'value', mtlsState.mode || 'off');
+
+    const routesList = mtlsState.routes || [];
+    const protectedRoutes = routesList.filter((r) => r.protected);
+    const meta = document.getElementById('mtlsCoverageMeta');
+    if (meta) {
+        meta.textContent = protectedRoutes.length
+            ? `${protectedRoutes.length} site${protectedRoutes.length === 1 ? '' : 's'} protected · ${activeClients().length} active certificate${activeClients().length === 1 ? '' : 's'}`
+            : 'No sites protected';
+    }
+
+    const lines = [];
+    const httpOnly = protectedRoutes.filter((r) => !r.tls).map((r) => r.label);
+    if (httpOnly.length) {
+        lines.push(`These sites require a certificate but have no TLS, so every request is refused until TLS is on: ${httpOnly.join(', ')}.`);
+    }
+    const unreachable = protectedRoutes.filter((r) => r.tls && r.opened_by.length === 0).map((r) => r.label);
+    if (unreachable.length) {
+        lines.push(`Nobody can open these protected sites, because no active certificate opens them: ${unreachable.join(', ')}. Issue a certificate for them or edit an existing one.`);
+    }
+    const warn = document.getElementById('mtlsWarnings');
+    if (warn) {
+        warn.textContent = lines.join(' ');
+        warn.classList.toggle('hidden', lines.length === 0);
+    }
+
+    // Keep the issue form's site list current without losing ticks.
+    const issueSites = document.getElementById('issueSites');
+    if (issueSites) {
+        const ticked = new Set(Array.from(issueSites.querySelectorAll('input:checked')).map((b) => b.value));
+        const all = document.querySelector('input[name="issueScope"]:checked')?.value === 'all';
+        renderSitePicker(issueSites, 'issueScope', all, ticked);
+    }
+
+    renderCA();
+    renderMTLSClients();
+}
+
+function renderCA() {
+    const caBox = document.getElementById('mtlsCaInfo');
+    const ca = mtlsState.ca;
+    document.getElementById('downloadCaBtn')?.classList.toggle('hidden', !ca);
+    document.getElementById('rotateCaBtn')?.classList.toggle('hidden', !ca);
+    if (!caBox) return;
+    caBox.textContent = '';
+    if (!ca) {
+        caBox.appendChild(el('p', { className: 'help-text' }, 'No CA yet. It is created automatically when you issue the first certificate.'));
+        return;
+    }
+    const block = el('div', { className: 'code-block' });
+    for (const [k, v] of [
+        ['Subject', ca.subject],
+        ['SHA-256', ca.fingerprint],
+        ['Expires', formatDate(ca.not_after)],
+    ]) {
+        const line = el('div', { className: 'code-line' });
+        line.appendChild(el('span', { className: 'code-key' }, k));
+        line.appendChild(el('code', {}, v));
+        block.appendChild(line);
+    }
+    caBox.appendChild(block);
+    if (ca.restricted) {
+        caBox.appendChild(
+            el(
+                'p',
+                { className: 'help-text' },
+                'This CA is name-constrained so it cannot vouch for websites or email addresses, which is what matters for trusting it on a device. The Mac and iPhone profile installs it so browsers offer the certificate.',
+            ),
+        );
+    } else {
+        caBox.appendChild(
+            el(
+                'p',
+                { className: 'auth-warning' },
+                'This CA was created by an earlier version and is not restricted to client certificates, so the Mac and iPhone profile leaves it out. Without it, macOS may mark certificates "untrusted" and browsers may not offer them. Rotate the CA to get a restricted one; this revokes the current certificates, so reissue them afterwards.',
+            ),
+        );
+    }
+}
+
+function renderMTLSClients() {
+    const tbody = document.querySelector('#mtlsClientsTable tbody');
+    if (!tbody) return;
+    tbody.textContent = '';
+    const clients = (mtlsState.clients || []).filter((c) => clientFilter === 'all' || c.state === 'active');
+    if (clients.length === 0) {
+        const tr = el('tr');
+        tr.appendChild(
+            el(
+                'td',
+                { colspan: '5', className: 'table-empty' },
+                mtlsState.clients?.length ? 'No active certificates.' : 'No certificates issued yet.',
+            ),
+        );
+        tbody.appendChild(tr);
+        return;
+    }
+    const stateClass = { active: 'state-ok', expired: 'state-warn', revoked: 'state-err' };
+    for (const c of clients) {
+        const tr = el('tr');
+        const nameTd = el('td');
+        nameTd.appendChild(el('span', {}, c.name));
+        nameTd.appendChild(el('span', { className: 'cell-sub mono', title: `SHA-256 ${c.fingerprint}` }, c.fingerprint.slice(0, 11) + '…'));
+        tr.appendChild(nameTd);
+        tr.appendChild(el('td', { className: 'cell-wrap' }, describeAccess(c)));
+        tr.appendChild(el('td', {}, formatDate(c.not_after)));
+        const stateTd = el('td');
+        stateTd.appendChild(
+            el(
+                'span',
+                { className: `state-text ${stateClass[c.state] || 'state-muted'}` },
+                c.state === 'revoked' && c.revoked_at ? `Revoked ${formatDate(c.revoked_at)}` : c.state[0].toUpperCase() + c.state.slice(1),
+            ),
+        );
+        tr.appendChild(stateTd);
+        const actions = el('td', { className: 'col-right row-actions' });
+        if (c.state === 'active') {
+            actions.appendChild(el('button', { type: 'button', className: 'btn btn-secondary btn-sm', 'data-action': 'edit-access', 'data-id': c.id }, 'Edit sites'));
+        }
+        if (c.state !== 'revoked') {
+            actions.appendChild(el('button', { type: 'button', className: 'btn btn-danger btn-sm', 'data-action': 'revoke-client', 'data-id': c.id }, 'Revoke'));
+        }
+        tr.appendChild(actions);
+        tbody.appendChild(tr);
+    }
+}
+
+async function saveMTLSConfig() {
+    const mode = document.getElementById('mtlsGlobalMode').value;
+    if (mode === 'require' && globalMTLSMode() !== 'require') {
+        const ok = await askConfirm(
+            'Require Certificates Everywhere',
+            'Every site that does not set its own option will refuse visitors without a client certificate that opens it, starting now. Continue?',
+            'Require',
+        );
+        if (!ok) return;
+    }
+    try {
+        await api('PUT', '/mtls/config', { mode });
+        dirtyForms.delete('mtls');
+        showToast(mode === 'require' ? 'Certificates now required on every site by default' : 'Each site now decides', 'success');
+        loadConfig();
+        loadMTLS();
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+async function rotateCA() {
+    const ok = await askConfirm(
+        'Rotate Certificate Authority',
+        'A new CA replaces the current one. Every certificate issued so far stops working immediately, including open connections, and has to be reissued and installed again. Also remove the old "ProxyGate access" profiles from Macs, iPhones and iPads: rotating does not remove the old CA from devices. Continue?',
+        'Rotate CA',
+    );
+    if (!ok) return;
+    try {
+        await api('POST', '/mtls/ca/rotate');
+        showToast('CA rotated; reissue certificates for your devices', 'warning');
+        loadMTLS();
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+// Opens the Client Certs page with the issue form preset to one site.
+function issueForRoute(routeId) {
+    closeModal('addRouteModal');
+    navigateTo('mtls');
+    const box = document.getElementById('issueSites');
+    renderSitePicker(box, 'issueScope', false, new Set([routeId]));
+    document.getElementById('issueClientForm').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    document.getElementById('clientName').focus();
+}
+
+async function issueClient(event) {
+    event.preventDefault();
+    setFormError('issueClientError', '');
+    const access = readSitePicker(document.getElementById('issueSites'), 'issueScope');
+    if (!access.all_routes && access.routes.length === 0) {
+        setFormError('issueClientError', 'Tick at least one site, or choose every protected site.');
+        return;
+    }
+    const name = document.getElementById('clientName').value.trim();
+    const body = {
+        name,
+        validity_days: parseInt(document.getElementById('clientValidity').value, 10) || 0,
+        password: document.getElementById('clientPassword').value,
+        encryption: document.getElementById('clientEncryption').value,
+        ...access,
+    };
+    await withBusy(document.getElementById('issueClientBtn'), async () => {
+        try {
+            const res = await api('POST', '/mtls/clients', body);
+            issuedBundle = {
+                client: res.client,
+                slug: name.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'client',
+                p12: res.p12,
+                mobileconfig: res.mobileconfig,
+                cert: res.cert_pem,
+                key: res.key_pem,
+            };
+            document.getElementById('issuedClientPassword').textContent = res.password;
+            document.getElementById('issueClientForm').reset();
+            document.getElementById('clientValidity').value = '365';
+            showToast(`Certificate issued for ${res.client.name}`, 'success');
+            await loadMTLS();
+            renderNextSteps();
+            selectPlatform(detectPlatform());
+            document.getElementById('nextSteps').scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } catch (e) {
+            setFormError('issueClientError', e.message);
+        }
+    });
+}
+
+// The sites the just-issued certificate opens.
+function issuedSites() {
+    if (!issuedBundle) return [];
+    const c = issuedBundle.client;
+    const routesList = mtlsState.routes || [];
+    return c.all_routes ? routesList.filter((r) => r.protected) : routesList.filter((r) => (c.routes || []).includes(r.id));
+}
+
+function renderNextSteps() {
+    const panel = document.getElementById('nextSteps');
+    if (!issuedBundle) {
+        panel.classList.add('hidden');
+        return;
+    }
+    const c = issuedBundle.client;
+    panel.classList.remove('hidden');
+    document.getElementById('nextStepsTitle').textContent = `Next steps for "${c.name}" (valid until ${formatDate(c.not_after)})`;
+
+    const sites = issuedSites();
+    const protect = document.getElementById('nextStepsProtect');
+    protect.textContent = '';
+    if (c.all_routes && sites.length === 0) {
+        protect.appendChild(el('p', { className: 'help-text' }, 'This certificate opens every protected site, but no site requires a certificate yet. Set a site to "Required" in its route settings, or change the default above.'));
+    }
+    for (const r of sites) {
+        const row = el('div', { className: 'step-row' });
+        row.appendChild(el('span', { className: 'site-name' }, r.label));
+        if (!r.tls) {
+            row.appendChild(el('span', { className: 'state-text state-err' }, 'needs TLS first: request a certificate on the Certificates page'));
+        } else if (r.protected) {
+            row.appendChild(el('span', { className: 'state-text state-ok' }, 'asks for a certificate ✓'));
+        } else {
+            row.appendChild(el('span', { className: 'state-text state-warn' }, 'still public'));
+            row.appendChild(el('button', { type: 'button', className: 'btn btn-primary btn-sm', 'data-action': 'require-route', 'data-id': r.id }, 'Require a certificate here'));
+        }
+        protect.appendChild(row);
+    }
+
+    const test = document.getElementById('nextStepsTest');
+    test.textContent = '';
+    const testable = sites.filter((r) => r.tls && r.protected);
+    if (testable.length === 0) {
+        test.appendChild(el('p', { className: 'help-text' }, 'Once a site asks for a certificate (step 3), open it here.'));
+    }
+    for (const r of testable) {
+        const a = el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer', className: 'btn btn-secondary btn-sm' }, `Open ${r.label} ↗`);
+        test.appendChild(a);
+    }
+}
+
+async function requireRoute(id) {
+    try {
+        await api('PUT', `/routes/${encodeURIComponent(id)}`, { mtls: 'require' });
+        showToast(`${mtlsRoute(id)?.label || 'Site'} now asks for a certificate`, 'success');
+        await loadMTLS();
+        loadRoutes();
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+function detectPlatform() {
+    const ua = navigator.userAgent;
+    if (/iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 'ios';
+    if (/Firefox\//.test(ua)) return 'firefox';
+    if (/Android/.test(ua)) return 'android';
+    if (/Mac OS X|Macintosh/.test(ua)) return 'mac';
+    if (/Windows/.test(ua)) return 'windows';
+    return 'curl';
+}
+
+const PLATFORM_HELP = {
+    mac: [
+        'Download the .mobileconfig file and double-click it.',
+        'Open System Settings → General → Device Management (on older macOS: Privacy & Security → Profiles), select "ProxyGate access", click Install and enter the password above.',
+        'It installs the certificate and the ProxyGate CA. The CA is name-constrained so it cannot vouch for websites or email addresses. Safari and Chrome then offer the certificate. Remove the profile when the device no longer needs access, and after the CA is rotated.',
+        'Keychain Access may still show the certificate as "not verified" or "untrusted" if the CA is left out (see Certificate Authority below). That is cosmetic; what matters is that the browser offers it.',
+        'The first time a site asks, macOS may ask for your Mac login password so Safari can use the key. Click "Always Allow", not "Allow". If it keeps asking: Keychain Access → login → My Certificates → expand the certificate → double-click its private key → Access Control → "Allow all applications to access this item" → Save Changes.',
+    ],
+    ios: [
+        'Download the .mobileconfig file in Safari and tap Allow.',
+        'Open Settings → Profile Downloaded → Install, and enter your passcode and then the password above.',
+        'iOS shows "Not Verified" for the profile because it is not signed by Apple or a public company. That is expected.',
+        'Safari and apps using the system browser then offer the certificate.',
+    ],
+    windows: [
+        'Download the .p12 file and double-click it.',
+        'Choose "Current User", click Next, enter the password above, and leave the store as "Automatically select".',
+        'Edge and Chrome then offer the certificate. Windows may call it untrusted because the CA is private; that does not stop it working.',
+    ],
+    android: [
+        'Download the .p12 file.',
+        'Open Settings → Security → Encryption & credentials → Install a certificate → "VPN & app user certificate", pick the file and enter the password above.',
+        'Chrome then offers the certificate.',
+    ],
+    firefox: [
+        'Firefox keeps its own certificates. Download the .p12 file.',
+        'Open Settings → Privacy & Security → Certificates → View Certificates → Your Certificates → Import, pick the file and enter the password above.',
+    ],
+    curl: [
+        'Download the .crt and .key files, then:',
+        'curl --cert client.crt --key client.key https://your.site/',
+    ],
+};
+
+function selectPlatform(platform) {
+    document.querySelectorAll('#platformTabs .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.platform === platform));
+    const help = document.getElementById('platformHelp');
+    help.textContent = '';
+    const ol = el('ol');
+    for (const step of PLATFORM_HELP[platform] || []) {
+        const li = el('li');
+        if (step.startsWith('curl ')) {
+            li.appendChild(el('code', {}, step.replace('client.crt', `${issuedBundle?.slug || 'client'}.crt`).replace('client.key', `${issuedBundle?.slug || 'client'}.key`)));
+        } else {
+            li.textContent = step;
+        }
+        ol.appendChild(li);
+    }
+    help.appendChild(ol);
+    // Point the primary download button at this platform's file.
+    const apple = platform === 'mac' || platform === 'ios';
+    document.getElementById('dlAppleBtn').className = `btn btn-sm ${apple ? 'btn-primary' : 'btn-secondary'}`;
+    document.getElementById('dlP12Btn').className = `btn btn-sm ${!apple && platform !== 'curl' ? 'btn-primary' : 'btn-secondary'}`;
+}
+
+function downloadBlob(filename, data, type) {
+    const url = URL.createObjectURL(new Blob([data], { type }));
+    const a = el('a', { href: url, download: filename });
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+}
+
+function downloadIssued(kind) {
+    if (!issuedBundle) return;
+    const { slug } = issuedBundle;
+    if (kind === 'p12') {
+        downloadBlob(`${slug}.p12`, b64ToBytes(issuedBundle.p12), 'application/x-pkcs12');
+    } else if (kind === 'mobileconfig') {
+        downloadBlob(`${slug}.mobileconfig`, b64ToBytes(issuedBundle.mobileconfig), 'application/x-apple-aspen-config');
+    } else if (kind === 'pem') {
+        downloadBlob(`${slug}.crt`, issuedBundle.cert, 'application/x-pem-file');
+        setTimeout(() => downloadBlob(`${slug}.key`, issuedBundle.key, 'application/x-pem-file'), 300);
+    }
+}
+
+function dismissIssued() {
+    issuedBundle = null;
+    const pw = document.getElementById('issuedClientPassword');
+    if (pw) pw.textContent = '';
+    document.getElementById('nextSteps')?.classList.add('hidden');
+}
+
+function openAccessModal(id) {
+    const c = (mtlsState.clients || []).find((x) => x.id === id);
+    if (!c) return;
+    document.getElementById('accessClientId').value = id;
+    document.getElementById('accessModalTitle').textContent = `Sites "${c.name}" opens`;
+    setFormError('accessFormError', '');
+    renderSitePicker(document.getElementById('accessSites'), 'accessScope', c.all_routes, new Set(c.routes || []));
+    document.getElementById('accessModal').classList.remove('hidden');
+}
+
+async function saveAccess(event) {
+    event.preventDefault();
+    const id = document.getElementById('accessClientId').value;
+    const access = readSitePicker(document.getElementById('accessSites'), 'accessScope');
+    if (!access.all_routes && access.routes.length === 0) {
+        setFormError('accessFormError', 'Tick at least one site, or choose every protected site. To stop a certificate opening anything, revoke it.');
+        return;
+    }
+    await withBusy(document.getElementById('saveAccessBtn'), async () => {
+        try {
+            await api('PUT', `/mtls/clients/${encodeURIComponent(id)}/access`, access);
+            closeModal('accessModal');
+            showToast('Certificate access updated', 'success');
+            loadMTLS();
+        } catch (e) {
+            setFormError('accessFormError', e.message);
+        }
+    });
+}
+
+async function revokeClient(id) {
+    const c = mtlsState.clients.find((x) => x.id === id);
+    const label = c ? c.name : id;
+    const ok = await askConfirm(
+        'Revoke Certificate',
+        `Revoke "${label}"? It stops opening any site immediately, including connections already open. This cannot be undone; issue a new certificate if the device needs access again.`,
+        'Revoke',
+    );
+    if (!ok) return;
+    try {
+        await api('POST', `/mtls/clients/${encodeURIComponent(id)}/revoke`);
+        showToast(`Revoked ${label}`, 'success');
+        loadMTLS();
     } catch (e) {
         showToast(e.message, 'error');
     }
@@ -1467,9 +2078,14 @@ function navigateTo(page) {
         history.replaceState(null, '', `#${page}`);
     }
 
+    // The one-time private key download does not outlive the page.
+    if (page !== 'mtls') dismissIssued();
+
     if (page === 'certificates') {
         loadChallenges();
         loadCertsStatus();
+    } else if (page === 'mtls') {
+        loadMTLS();
     } else if (page === 'dns') {
         loadGoDaddyDomains();
     } else if (page === 'settings') {
@@ -1519,11 +2135,33 @@ function toggleSidebar() {
 async function copyFromElement(targetId) {
     const target = document.getElementById(targetId);
     if (!target || !target.textContent) return;
+    const text = target.textContent;
+    // navigator.clipboard only exists on HTTPS or localhost; the admin UI is
+    // often reached over plain HTTP on the LAN, so fall back to execCommand.
     try {
-        await navigator.clipboard.writeText(target.textContent);
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(text);
+        } else {
+            const ta = el('textarea', { readonly: '', 'aria-hidden': 'true', className: 'clipboard-helper' });
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            let ok = false;
+            try {
+                ok = document.execCommand('copy');
+            } finally {
+                ta.remove(); // never leave the password in the page
+            }
+            if (!ok) throw new Error('copy refused');
+        }
         showToast('Copied to clipboard', 'success');
     } catch {
-        showToast('Unable to copy automatically — select text manually', 'warning');
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        showToast('Copy it manually: the text is selected, press Cmd/Ctrl+C', 'warning');
     }
 }
 
@@ -1561,6 +2199,35 @@ function bindEvents() {
 
     // Route form submit
     document.getElementById('routeForm')?.addEventListener('submit', saveRoute);
+    document.getElementById('routeMTLS')?.addEventListener('change', updateRouteMTLSHint);
+    document.getElementById('routeTLS')?.addEventListener('change', updateRouteMTLSHint);
+
+    // Client certificates (mTLS)
+    document.getElementById('saveMtlsConfigBtn')?.addEventListener('click', (e) =>
+        withBusy(e.currentTarget, saveMTLSConfig),
+    );
+    document.getElementById('rotateCaBtn')?.addEventListener('click', (e) => withBusy(e.currentTarget, rotateCA));
+    document.getElementById('issueClientForm')?.addEventListener('submit', issueClient);
+    document.getElementById('accessForm')?.addEventListener('submit', saveAccess);
+    document.querySelectorAll('input[name="issueScope"]').forEach((r) =>
+        r.addEventListener('change', () => syncSitePicker(document.getElementById('issueSites'), 'issueScope')),
+    );
+    document.querySelectorAll('input[name="accessScope"]').forEach((r) =>
+        r.addEventListener('change', () => syncSitePicker(document.getElementById('accessSites'), 'accessScope')),
+    );
+    document.getElementById('platformTabs')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-platform]');
+        if (btn) selectPlatform(btn.dataset.platform);
+    });
+    document.getElementById('clientFilterGroup')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-client-filter]');
+        if (!btn) return;
+        clientFilter = btn.dataset.clientFilter;
+        document.querySelectorAll('#clientFilterGroup .seg-btn').forEach((b) => {
+            b.classList.toggle('active', b === btn);
+        });
+        renderMTLSClients();
+    });
 
     // Dashboard search & event log controls
     document.getElementById('dashboardRouteSearch')?.addEventListener('input', (e) => {
@@ -1687,6 +2354,18 @@ function bindEvents() {
                 document.getElementById('dnsRecordValue').textContent = ch.record_value || '';
                 showStep(2);
             }
+        } else if (action === 'revoke-client') {
+            revokeClient(target.dataset.id);
+        } else if (action === 'edit-access') {
+            openAccessModal(target.dataset.id);
+        } else if (action === 'issue-for-route') {
+            issueForRoute(target.dataset.id);
+        } else if (action === 'require-route') {
+            withBusy(target, () => requireRoute(target.dataset.id));
+        } else if (action === 'download-issued') {
+            downloadIssued(target.dataset.kind);
+        } else if (action === 'dismiss-issued') {
+            dismissIssued();
         } else if (action === 'select-domain') {
             loadDNSRecords(target.dataset.domain);
         } else if (action === 'delete-dns-record') {
@@ -1702,6 +2381,7 @@ function bindEvents() {
         }
         if (e.key === 'Escape') {
             closeModal('addRouteModal');
+            closeModal('accessModal');
             closeModal('confirmModal');
             closeSidebar();
         }
@@ -1718,6 +2398,8 @@ function setFormError(id, message) {
 
 function showAuthScreen(mode, status = {}) {
     authenticated = false;
+    // Never leave an issued private key behind for the next person to sign in.
+    dismissIssued();
     if (ws) {
         try { ws.close(); } catch { /* already closed */ }
     }
@@ -1766,6 +2448,7 @@ function startApp() {
     loadChallenges();
     loadCertsStatus();
     loadSecurityStatus();
+    loadMTLS();
     const page = location.hash.replace('#', '');
     navigateTo(PAGE_TITLES[page] ? page : 'dashboard');
     appStarted = true;

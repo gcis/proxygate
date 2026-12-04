@@ -10,6 +10,9 @@ A self-hosted reverse proxy in one small binary. ProxyGate routes domains and pa
 
 Full docs: <https://gcis.github.io/proxygate/>
 
+- [Client certificates (mTLS) guide](https://gcis.github.io/proxygate/client-certificates.html): set up a device, install on each platform, troubleshooting
+- [Security](https://gcis.github.io/proxygate/security.html) · [API reference](https://gcis.github.io/proxygate/api.html) · [Deployment](docs/deployment.md)
+
 > **DISCLAIMER: This software is provided for educational and development purposes. It has not been through a formal security audit. Do not use in production environments without thorough review. See [Security Considerations](#security-considerations).**
 
 ## Features
@@ -17,7 +20,8 @@ Full docs: <https://gcis.github.io/proxygate/>
 - **Certificates handled for you** — Let's Encrypt via the DNS-01 challenge: the TXT record is published through the GoDaddy API, so Let's Encrypt never has to connect to the machine
 - **Routes, certificates and DNS in one UI** — add a route, request a certificate (the challenge TXT record is published for you), and create A/CNAME records without leaving the page
 - **Automatic renewal** — a daily check renews certificates with 30 days or fewer left and hot-reloads them without a restart (renewal needs GoDaddy credentials)
-- **Domain and path routing** — longest path prefix wins; WebSocket and server-sent events pass through; route changes apply live
+- **Domain and path routing** — longest path prefix wins, matched on whole path segments and ignoring case (`/api` covers `/api/x` and `/API`, not `/apiv2`); on domains mixing protected and other routes, ambiguous paths (`..`, `//`, encoded slashes or dots) are refused and path variants are checked against protected prefixes; WebSocket and server-sent events pass through; route changes apply live
+- **Client certificates (mTLS)** — require a client certificate globally or per route (even per path prefix), issue certificates from the UI as a password-protected `.p12` for browsers and phones, restrict a route to specific clients, revoke instantly (open WebSocket and streaming connections are cut too); the backend receives the client identity in `X-Client-Cert-*` headers
 - **Small footprint** — one ~3.5 MB download, no Docker or database, one JSON config; about 14 MB of RAM with six routes on a small ARM edge device, with a small CPU footprint; starts in about 10 ms; binds ports 80/443 without root
 - **Locked-down admin** — password with a one-time setup code and `proxygate passwd` recovery, API tokens for scripts, localhost-only by default, network allowlist, GoDaddy credentials encrypted at rest by default
 - **Optional hardening** — HTTPS for the admin UI, refusing logins over plain HTTP, session lifetimes and strong password rules ([security guide](https://gcis.github.io/proxygate/security.html))
@@ -123,6 +127,31 @@ With GoDaddy configured, the entire certificate flow is automated:
 4. Click **Verify & Complete** → certificate is fetched and installed
 5. The proxy route is updated with TLS — all automatically
 
+### 5. Client Certificates (mTLS)
+
+A client certificate works like a key for one device or person, and **each certificate opens only the sites you choose** (or, if you say so, every protected site). A site asks for a certificate only once it is set to require one.
+
+1. Open **Client Certs**, enter who it is for (e.g. `alice-iphone`), tick the sites it may open and click **Issue Certificate**
+2. Follow **Next steps** on the same page:
+   - **Download.** On a Mac, iPhone or iPad use the `.mobileconfig` profile: one file that installs the certificate together with the ProxyGate CA, so the system treats the certificate as valid and Safari and Chrome offer it. Elsewhere use the `.p12`, or `.crt` + `.key` for curl. ProxyGate does not keep the private key.
+   - **Install.** There are instructions for each platform. The installer asks for the password shown (letters and digits only).
+   - **Protect.** Any chosen site that does not ask for certificates yet has a **Require a certificate here** button.
+   - **Test.** There is a link to each site; the browser asks which certificate to use.
+3. Change what a certificate opens with **Edit sites**, and revoke it from the same list. Both take effect at once, including connections that are already open.
+
+The route editor shows which certificates open that site and offers **Issue a certificate for this site**.
+
+The ProxyGate CA is restricted: it is created for client certificates only and is name-constrained so it cannot vouch for websites or email addresses, which is why the profile installs it on your devices. Keep `data/mtls/ca.key` safe all the same, and remove old profiles from devices after rotating the CA. A CA created by an earlier version is not restricted; the Client Certs page says so and suggests rotating it.
+
+Routes must be served over HTTPS for client certificates to work; a route that requires one without TLS refuses every request.
+
+Common snags:
+- **No certificate prompt:** quit and reopen the browser.
+- **Safari keeps asking for your Mac password:** click **Always Allow**.
+- **"Untrusted":** expected for a private CA; the `.mobileconfig` fixes it on Apple devices.
+
+These and more are covered in the [client certificates guide](https://gcis.github.io/proxygate/client-certificates.html#troubleshooting). How the checks work is in the [security guide](https://gcis.github.io/proxygate/security.html#mtls).
+
 ## Architecture
 
 ```
@@ -162,10 +191,16 @@ With GoDaddy configured, the entire certificate flow is automated:
       "domain": "app.example.com",
       "target_host": "127.0.0.1",
       "target_port": 3000,
-      "tls_enabled": false,
+      "tls_enabled": true,
+      "cert_file": "./certs/app.example.com.crt",
+      "key_file": "./certs/app.example.com.key",
+      "mtls": "require",
       "enabled": true
     }
   ],
+  "mtls": {
+    "mode": "off"
+  },
   "godaddy": {
     "api_key": "",
     "api_secret": "",
@@ -179,6 +214,8 @@ With GoDaddy configured, the entire certificate flow is automated:
   }
 }
 ```
+
+Which certificates open which routes is stored with the certificates in `data/mtls/clients.json`, not in this file. `mtls.mode` is `"off"` or `"require"`. On a route, leave `mtls` out (or set `"inherit"`) to use that default, or set `"off"` or `"require"`. An unrecognised value is treated as `"require"` and logged at startup, so a typo never leaves a route public.
 
 ## Configuration Encryption
 
@@ -304,6 +341,14 @@ All endpoints are prefixed with `/api` and, except the public `/api/auth/*` ones
 | DELETE | `/api/godaddy/domains/{d}/records/{type}/{name}` | Delete DNS record |
 | POST | `/api/godaddy/auto-dns` | Auto-create DNS record |
 | GET | `/api/certs/status` | Certificate expiry and renewal metrics |
+| GET | `/api/mtls` | mTLS default, client CA and issued client certificates |
+| PUT | `/api/mtls/config` | Set the mTLS default for routes (`off` / `require`) |
+| POST | `/api/mtls/clients` | Issue a client certificate (returns `.p12` + PEM once) |
+| PUT | `/api/mtls/clients/{id}/access` | Change which sites a client certificate opens |
+| POST | `/api/mtls/clients/{id}/revoke` | Revoke a client certificate |
+| POST | `/api/mtls/ca` | Create the client CA now |
+| GET | `/api/mtls/ca.crt` | Download the client CA certificate |
+| POST | `/api/mtls/ca/rotate` | Replace the client CA (revokes all client certificates) |
 | GET | `/ws` | WebSocket for live updates |
 
 ## License

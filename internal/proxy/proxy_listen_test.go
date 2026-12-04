@@ -36,12 +36,31 @@ func (l *lockedBuf) String() string { l.mu.Lock(); defer l.mu.Unlock(); return l
 
 func freePort(t *testing.T) int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	return freePorts(t, 1)[0]
+}
+
+// freePorts returns n distinct free ports. All probe listeners stay open
+// until every port is chosen, so the same port is never handed out twice
+// (which made HTTP and HTTPS collide now and then), and they bind every
+// interface, as the engine does.
+func freePorts(t *testing.T, n int) []int {
+	t.Helper()
+	ports := make([]int, 0, n)
+	var ls []net.Listener
+	defer func() {
+		for _, l := range ls {
+			l.Close()
+		}
+	}()
+	for len(ports) < n {
+		l, err := net.Listen("tcp", ":0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ls = append(ls, l)
+		ports = append(ports, l.Addr().(*net.TCPAddr).Port)
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	return ports
 }
 
 func waitListening(t *testing.T, port int) {
@@ -70,7 +89,8 @@ func TestEngine_ListenersEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	httpPort, httpsPort := freePort(t), freePort(t)
+	ports := freePorts(t, 2)
+	httpPort, httpsPort := ports[0], ports[1]
 	_ = mgr.Update(func(c *config.Config) {
 		c.Server.HTTPPort, c.Server.HTTPSPort = httpPort, httpsPort
 		c.Routes = []config.ProxyRoute{
@@ -193,9 +213,10 @@ func TestEngine_StopTimesOutWithOpenConnection(t *testing.T) {
 	defer close(release)
 
 	mgr, _ := config.NewManager(t.TempDir() + "/config.json")
-	httpPort := freePort(t)
+	ports := freePorts(t, 2)
+	httpPort := ports[0]
 	_ = mgr.Update(func(c *config.Config) {
-		c.Server.HTTPPort, c.Server.HTTPSPort = httpPort, freePort(t)
+		c.Server.HTTPPort, c.Server.HTTPSPort = httpPort, ports[1]
 		c.Routes = []config.ProxyRoute{{ID: "slow", Domain: "slow.test", TargetHost: "127.0.0.1", TargetPort: backendPort(t, backend), Enabled: true}}
 	})
 	engine := proxy.NewEngine(mgr, silentLogger())

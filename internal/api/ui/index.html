@@ -89,8 +89,9 @@
                 <li><a href="#dashboard" data-page="dashboard" class="active"><span class="nav-index">01</span><span>Dashboard</span></a></li>
                 <li><a href="#routes" data-page="routes"><span class="nav-index">02</span><span>Proxy Routes</span></a></li>
                 <li><a href="#certificates" data-page="certificates"><span class="nav-index">03</span><span>Certificates</span></a></li>
-                <li><a href="#dns" data-page="dns"><span class="nav-index">04</span><span>DNS Management</span></a></li>
-                <li><a href="#settings" data-page="settings"><span class="nav-index">05</span><span>Settings</span></a></li>
+                <li><a href="#mtls" data-page="mtls"><span class="nav-index">04</span><span>Client Certs</span></a></li>
+                <li><a href="#dns" data-page="dns"><span class="nav-index">05</span><span>DNS Management</span></a></li>
+                <li><a href="#settings" data-page="settings"><span class="nav-index">06</span><span>Settings</span></a></li>
             </ul>
             <div class="sidebar-footer">
                 <div class="sidebar-doc-links">
@@ -287,6 +288,160 @@
                             <button class="btn btn-secondary btn-sm" id="refreshChallengesBtn" type="button">Refresh</button>
                         </div>
                         <div id="challengesList"></div>
+                    </div>
+                </section>
+
+                <!-- Client certificates (mutual TLS) -->
+                <section id="page-mtls" class="page">
+                    <p id="mtlsLoadError" class="form-error hidden" role="alert"></p>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <h3>Client Certificates</h3>
+                            <span class="toolbar-meta" id="mtlsCoverageMeta">No sites protected</span>
+                        </div>
+                        <p class="help-text">A client certificate works like a key for one device or person. You choose which sites each certificate opens. A site only asks for a certificate once you <strong>require</strong> one for it, here or in its route settings. Certificates only work on sites served over HTTPS. <a href="/docs/client-certificates.html" target="_blank" rel="noopener">Step-by-step guide and troubleshooting</a>.</p>
+                        <p id="mtlsWarnings" class="auth-warning hidden" role="note"></p>
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label for="mtlsGlobalMode">Default for sites</label>
+                                <select id="mtlsGlobalMode">
+                                    <option value="off">Each site decides (recommended)</option>
+                                    <option value="require">Require a certificate on every site</option>
+                                </select>
+                                <span class="field-hint">Sites set to "Off" in their own settings stay public either way.</span>
+                            </div>
+                        </div>
+                        <button class="btn btn-secondary" id="saveMtlsConfigBtn" type="button">Save Default</button>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <h3>Issue a Certificate</h3>
+                        </div>
+                        <form id="issueClientForm" autocomplete="off">
+                            <div class="form-row">
+                                <div class="form-group">
+                                    <label for="clientName">Who is it for?</label>
+                                    <input type="text" id="clientName" placeholder="alice-iphone" maxlength="64" required>
+                                    <span class="field-hint">A device or person, up to 64 characters. Your backend receives it in the <code>X-Client-Cert-Cn</code> header.</span>
+                                </div>
+                                <div class="form-group">
+                                    <label for="clientValidity">Valid for (days)</label>
+                                    <input type="number" id="clientValidity" value="365" min="1" max="1825" required>
+                                </div>
+                            </div>
+                            <fieldset class="form-group site-picker">
+                                <legend>Which sites can it open?</legend>
+                                <div class="site-picker-mode" role="radiogroup">
+                                    <label class="checkbox-label"><input type="radio" name="issueScope" value="some" checked> <span>Only the sites I tick</span></label>
+                                    <label class="checkbox-label"><input type="radio" name="issueScope" value="all"> <span>Every protected site, including ones protected later</span></label>
+                                </div>
+                                <div class="site-list" id="issueSites"></div>
+                            </fieldset>
+                            <details class="advanced">
+                                <summary>Advanced: password and file format</summary>
+                                <div class="form-row">
+                                    <div class="form-group">
+                                        <label for="clientPassword">File password</label>
+                                        <input type="text" id="clientPassword" placeholder="generated if empty" minlength="12" maxlength="128" autocomplete="off">
+                                        <span class="field-hint">At least 12 characters if you choose one.</span>
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="clientEncryption">.p12 encryption</label>
+                                        <select id="clientEncryption">
+                                            <option value="compatible">Compatible: works on every device (recommended)</option>
+                                            <option value="modern">Modern AES: only newer devices accept it</option>
+                                        </select>
+                                    </div>
+                                </div>
+                            </details>
+                            <p id="issueClientError" class="form-error hidden" role="alert"></p>
+                            <button class="btn btn-primary" type="submit" id="issueClientBtn">Issue Certificate</button>
+                        </form>
+                    </div>
+
+                    <div class="panel next-steps hidden" id="nextSteps" aria-live="polite">
+                        <div class="panel-header">
+                            <h3 id="nextStepsTitle">Next steps</h3>
+                            <button class="btn btn-secondary btn-sm" type="button" data-action="dismiss-issued">Done</button>
+                        </div>
+                        <p class="auth-warning">The private key exists only on this page. Download it now: it is cleared when you press Done, open another page or sign out.</p>
+
+                        <ol class="steps">
+                            <li>
+                                <h4>Download</h4>
+                                <div class="btn-group download-buttons">
+                                    <button class="btn btn-primary btn-sm" type="button" data-action="download-issued" data-kind="mobileconfig" id="dlAppleBtn">Mac, iPhone, iPad (.mobileconfig)</button>
+                                    <button class="btn btn-secondary btn-sm" type="button" data-action="download-issued" data-kind="p12" id="dlP12Btn">Windows, Android, Firefox (.p12)</button>
+                                    <button class="btn btn-secondary btn-sm" type="button" data-action="download-issued" data-kind="pem">curl and scripts (.crt + .key)</button>
+                                </div>
+                                <div class="code-block">
+                                    <div class="code-line">
+                                        <span class="code-key">Password</span>
+                                        <code id="issuedClientPassword" class="password-value"></code>
+                                        <button class="btn btn-secondary btn-sm copy-btn" type="button" data-copy-target="issuedClientPassword">Copy</button>
+                                    </div>
+                                </div>
+                                <span class="field-hint">You will be asked for this password when installing the file. It has no spaces or dashes.</span>
+                            </li>
+                            <li>
+                                <h4>Install it on the device</h4>
+                                <div class="segmented platform-tabs" id="platformTabs" role="tablist">
+                                    <button type="button" class="seg-btn" data-platform="mac">Mac</button>
+                                    <button type="button" class="seg-btn" data-platform="ios">iPhone / iPad</button>
+                                    <button type="button" class="seg-btn" data-platform="windows">Windows</button>
+                                    <button type="button" class="seg-btn" data-platform="android">Android</button>
+                                    <button type="button" class="seg-btn" data-platform="firefox">Firefox</button>
+                                    <button type="button" class="seg-btn" data-platform="curl">curl</button>
+                                </div>
+                                <div class="platform-help" id="platformHelp"></div>
+                            </li>
+                            <li>
+                                <h4>Make sure the sites ask for it</h4>
+                                <div id="nextStepsProtect"></div>
+                            </li>
+                            <li>
+                                <h4>Test it</h4>
+                                <div id="nextStepsTest"></div>
+                                <span class="field-hint">Your browser asks which certificate to use; pick this one. No prompt? Quit the browser completely and reopen it: browsers remember a cancelled choice until they restart. Still stuck? See <a href="/docs/client-certificates.html#troubleshooting" target="_blank" rel="noopener">troubleshooting</a>.</span>
+                            </li>
+                        </ol>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <h3>Certificates</h3>
+                            <div class="segmented" id="clientFilterGroup" role="group" aria-label="Filter client certificates">
+                                <button type="button" class="seg-btn active" data-client-filter="active">Active</button>
+                                <button type="button" class="seg-btn" data-client-filter="all">All</button>
+                            </div>
+                        </div>
+                        <div class="table-wrap">
+                            <table class="data-table" id="mtlsClientsTable">
+                                <thead>
+                                    <tr>
+                                        <th>Name</th>
+                                        <th>Opens</th>
+                                        <th>Expires</th>
+                                        <th>State</th>
+                                        <th class="col-right">Actions</th>
+                                    </tr>
+                                </thead>
+                                <tbody></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <h3>Certificate Authority</h3>
+                            <div class="btn-group">
+                                <a class="btn btn-secondary btn-sm hidden" id="downloadCaBtn" href="/api/mtls/ca.crt" download="proxygate-client-ca.crt">Download CA</a>
+                                <button class="btn btn-danger btn-sm hidden" id="rotateCaBtn" type="button">Rotate CA</button>
+                            </div>
+                        </div>
+                        <div id="mtlsCaInfo"></div>
                     </div>
                 </section>
 
@@ -555,11 +710,50 @@
                             <span class="field-hint" id="routeTLSHint"></span>
                         </div>
                     </div>
+                    <div class="form-group">
+                        <label for="routeMTLS">Client certificate (mTLS)</label>
+                        <select id="routeMTLS">
+                            <option value="">Use default</option>
+                            <option value="require">Required</option>
+                            <option value="off">Off</option>
+                        </select>
+                        <span class="field-hint" id="routeMTLSHint"></span>
+                    </div>
+                    <div class="form-group route-access hidden" id="routeMTLSAccess" aria-live="polite"></div>
                     <p id="routeFormError" class="form-error hidden" role="alert"></p>
                 </div>
                 <div class="modal-footer">
                     <button class="btn btn-secondary" type="button" data-close-modal="addRouteModal">Cancel</button>
                     <button class="btn btn-primary" type="submit" id="saveRouteBtn">Save Route</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Edit certificate access -->
+    <div class="modal hidden" id="accessModal" role="dialog" aria-modal="true" aria-labelledby="accessModalTitle">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3 id="accessModalTitle">Sites this certificate opens</h3>
+                <button class="modal-close" type="button" data-close-modal="accessModal" aria-label="Close modal">&times;</button>
+            </div>
+            <form id="accessForm">
+                <div class="modal-body">
+                    <input type="hidden" id="accessClientId">
+                    <fieldset class="form-group site-picker">
+                        <legend>Which sites can it open?</legend>
+                        <div class="site-picker-mode" role="radiogroup">
+                            <label class="checkbox-label"><input type="radio" name="accessScope" value="some" checked> <span>Only the sites I tick</span></label>
+                            <label class="checkbox-label"><input type="radio" name="accessScope" value="all"> <span>Every protected site, including ones protected later</span></label>
+                        </div>
+                        <div class="site-list" id="accessSites"></div>
+                    </fieldset>
+                    <p class="help-text">Takes effect at once. Open connections from this certificate to sites it no longer opens are closed.</p>
+                    <p id="accessFormError" class="form-error hidden" role="alert"></p>
+                </div>
+                <div class="modal-footer">
+                    <button class="btn btn-secondary" type="button" data-close-modal="accessModal">Cancel</button>
+                    <button class="btn btn-primary" type="submit" id="saveAccessBtn">Save</button>
                 </div>
             </form>
         </div>

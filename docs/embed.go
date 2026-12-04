@@ -6,5 +6,5 @@ import "embed"
 
 // FS holds the documentation pages and their assets.
 //
-//go:embed index.html api.html security.html docs.css docs.js screenshots
+//go:embed index.html api.html security.html client-certificates.html docs.css docs.js screenshots
 var FS embed.FS

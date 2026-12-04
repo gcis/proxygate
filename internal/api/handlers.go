@@ -19,6 +19,7 @@ import (
 	"github.com/gcis/proxygate/internal/certmanager"
 	"github.com/gcis/proxygate/internal/config"
 	"github.com/gcis/proxygate/internal/godaddy"
+	"github.com/gcis/proxygate/internal/mtls"
 	"github.com/gcis/proxygate/internal/proxy"
 )
 
@@ -39,6 +40,7 @@ type Server struct {
 	acmeClient    *acme.Client
 	godaddyClient *godaddy.Client
 	certMgr       *certmanager.Manager
+	mtls          *mtls.Manager
 	wsHub         *WSHub
 	logger        *slog.Logger
 	mux           *http.ServeMux
@@ -84,6 +86,7 @@ func NewServer(
 	s.loginLimiter = auth.NewLoginLimiter(loginMaxFailures, loginWindow)
 	s.hashSlots = make(chan struct{}, maxConcurrentHashes)
 	s.dnsPropagationWait = 30 * time.Second
+	s.initMTLS()
 
 	s.registerRoutes()
 
@@ -136,6 +139,16 @@ func (s *Server) registerRoutes() {
 
 	// Certificate status
 	s.mux.HandleFunc("GET /api/certs/status", s.handleCertsStatus)
+
+	// Mutual TLS: client CA and client certificates
+	s.mux.HandleFunc("GET /api/mtls", s.handleMTLSStatus)
+	s.mux.HandleFunc("PUT /api/mtls/config", s.handleUpdateMTLSConfig)
+	s.mux.HandleFunc("POST /api/mtls/ca", s.handleCreateMTLSCA)
+	s.mux.HandleFunc("POST /api/mtls/ca/rotate", s.handleRotateMTLSCA)
+	s.mux.HandleFunc("GET /api/mtls/ca.crt", s.handleDownloadMTLSCA)
+	s.mux.HandleFunc("POST /api/mtls/clients", s.handleIssueMTLSClient)
+	s.mux.HandleFunc("POST /api/mtls/clients/{id}/revoke", s.handleRevokeMTLSClient)
+	s.mux.HandleFunc("PUT /api/mtls/clients/{id}/access", s.handleUpdateMTLSClientAccess)
 
 	// Health check (for load balancers and k8s probes)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
@@ -243,6 +256,8 @@ func writeUpdateError(w http.ResponseWriter, err error) {
 		jsonError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, config.ErrRouteConflict):
 		jsonError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, mtls.ErrUnavailable):
+		jsonError(w, http.StatusServiceUnavailable, err.Error())
 	default:
 		jsonError(w, http.StatusInternalServerError, err.Error())
 	}
@@ -430,6 +445,7 @@ type routeInput struct {
 	CertFile   *string `json:"cert_file"`
 	KeyFile    *string `json:"key_file"`
 	AutoCert   *bool   `json:"auto_cert"`
+	MTLS       *string `json:"mtls"`
 	Enabled    *bool   `json:"enabled"`
 	CreatedAt  *string `json:"created_at"`
 	UpdatedAt  *string `json:"updated_at"`
@@ -482,6 +498,13 @@ func (in routeInput) apply(r *config.ProxyRoute) error {
 	if in.Enabled != nil {
 		r.Enabled = *in.Enabled
 	}
+	if in.MTLS != nil {
+		mode, err := normalizeMTLSMode(*in.MTLS, true)
+		if err != nil {
+			return badRequest("%s", err.Error())
+		}
+		r.MTLS = mode
+	}
 	if in.TLSEnabled != nil {
 		r.TLSEnabled = *in.TLSEnabled
 	}
@@ -491,6 +514,28 @@ func (in routeInput) apply(r *config.ProxyRoute) error {
 		return badRequest("TLS needs a certificate: request one on the Certificates page (TLS is switched on automatically once issued), or set cert_file and key_file")
 	}
 	return nil
+}
+
+// applyRoute returns the update function for a route. It runs inside the
+// config manager's update, so nothing is saved on a validation error.
+// Which certificates open a route is stored on the certificates (see
+// /api/mtls/clients), not on the route.
+func (s *Server) applyRoute(in routeInput) func(*config.ProxyRoute) error {
+	return in.apply
+}
+
+// ensureCAForRoute creates the client CA once a saved route requires client
+// certificates, so it is never left with nothing to trust. Failure (only
+// possible when the CA state is broken) is logged: the route then refuses
+// every request, which is the safe outcome, and the Client Certs page shows
+// the error.
+func (s *Server) ensureCAForRoute(r config.ProxyRoute) {
+	if !r.MTLSRequired(s.configMgr.Get().MTLS) {
+		return
+	}
+	if err := s.mtls.EnsureCA(); err != nil {
+		s.logger.Error("route requires client certificates but the client CA could not be created", "route", r.ID, "error", err)
+	}
 }
 
 func (s *Server) handleListRoutes(w http.ResponseWriter, r *http.Request) {
@@ -519,8 +564,14 @@ func (s *Server) handleCreateRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		route.ID = *in.ID
+		// Certificates may still list this ID from an earlier route with it;
+		// reusing it would silently open the new route to them.
+		if names := s.mtls.ReferencedBy(route.ID); len(names) > 0 {
+			jsonError(w, http.StatusConflict, fmt.Sprintf("id %q is still listed by client certificates (%s); choose another id", route.ID, strings.Join(names, ", ")))
+			return
+		}
 	}
-	if err := in.apply(&route); err != nil {
+	if err := s.applyRoute(in)(&route); err != nil {
 		writeUpdateError(w, err)
 		return
 	}
@@ -530,6 +581,7 @@ func (s *Server) handleCreateRoute(w http.ResponseWriter, r *http.Request) {
 		writeUpdateError(w, err)
 		return
 	}
+	s.ensureCAForRoute(created)
 
 	s.wsHub.Broadcast(WSMessage{Type: "route_added", Payload: created})
 	jsonResponse(w, http.StatusCreated, created)
@@ -554,11 +606,12 @@ func (s *Server) handleUpdateRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated, err := s.configMgr.ModifyRoute(id, in.apply)
+	updated, err := s.configMgr.ModifyRoute(id, s.applyRoute(in))
 	if err != nil {
 		writeUpdateError(w, err)
 		return
 	}
+	s.ensureCAForRoute(updated)
 
 	s.wsHub.Broadcast(WSMessage{Type: "route_updated", Payload: updated})
 	jsonResponse(w, http.StatusOK, map[string]interface{}{"status": "updated", "route": updated})
@@ -584,6 +637,10 @@ func (s *Server) handleDeleteRoute(w http.ResponseWriter, r *http.Request) {
 	if err := s.configMgr.RemoveRoute(id); err != nil {
 		writeUpdateError(w, err)
 		return
+	}
+	// Certificates granted this route no longer need to list it.
+	if err := s.mtls.ForgetRoute(id); err != nil {
+		s.logger.Warn("could not remove deleted route from client certificate access", "route", id, "error", err)
 	}
 
 	s.wsHub.Broadcast(WSMessage{Type: "route_deleted", Payload: map[string]string{"id": id}})

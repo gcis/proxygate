@@ -2,6 +2,7 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -17,17 +18,18 @@ import (
 	"time"
 
 	"github.com/gcis/proxygate/internal/config"
+	"github.com/gcis/proxygate/internal/mtls"
 )
 
 type Engine struct {
-	mu         sync.RWMutex
+	mu sync.RWMutex
 	// routes is a flat slice of enabled routes, sorted so that longer
 	// PathPrefixes come first (most-specific wins).
 	routes     []*config.ProxyRoute
 	tlsCerts   map[string]*tls.Certificate
 	httpServer *http.Server
 	tlsServer  *http.Server
-	httpsPort  int  // remembered so EnsureHTTPSStarted can bind the right port
+	httpsPort  int // remembered so EnsureHTTPSStarted can bind the right port
 	logger     *slog.Logger
 	configMgr  *config.Manager
 
@@ -37,22 +39,26 @@ type Engine struct {
 	clientAuth  ClientAuthority
 	mtlsGlobal  config.MTLSConfig
 	mtlsDomains map[string]bool
+
+	// live tracks in-flight requests (including upgraded WebSocket
+	// connections) admitted with a client certificate, so they can be cut
+	// when the certificate is revoked, the CA rotated or the route changed.
+	liveMu      sync.Mutex
+	live        map[*liveClient]struct{}
+	stopRecheck context.CancelFunc
 }
 
 // ClientAuthority supplies the trusted client CAs and decides whether a
 // presented client certificate is acceptable (signed, known, not revoked).
+// *mtls.Manager implements it.
 type ClientAuthority interface {
 	Pool() *x509.CertPool
-	Authorize(cert *x509.Certificate) (ClientIdentity, error)
+	Authorize(cert *x509.Certificate) (mtls.Client, error)
 }
 
-// ClientIdentity names an accepted client certificate.
-type ClientIdentity struct {
-	ID          string
-	Name        string
-	Serial      string
-	Fingerprint string
-}
+// recheckInterval is how often live mTLS connections are re-authorized, so a
+// certificate that expires mid-connection is cut too.
+const recheckInterval = 30 * time.Second
 
 // Headers describing the verified client certificate, set on requests to
 // mTLS routes. Incoming copies are always removed so clients cannot forge them.
@@ -63,13 +69,35 @@ const (
 	HeaderClientFingerprint = "X-Client-Cert-Fingerprint"
 )
 
-var clientCertHeaders = []string{HeaderClientID, HeaderClientCN, HeaderClientSerial, HeaderClientFingerprint}
+// normalizeHeaderName folds a header name the way CGI-style backends do
+// (case-insensitive, '_' equivalent to '-').
+func normalizeHeaderName(name string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(name), "_", "-"))
+}
 
-// SetClientAuth installs the authority used for mutual TLS.
+// isClientCertHeader matches every spelling a backend could read as one of
+// the identity headers, including X_Client_Cert_Id.
+func isClientCertHeader(name string) bool {
+	return strings.HasPrefix(normalizeHeaderName(name), "x-client-cert")
+}
+
+// SetClientAuth installs the authority used for mutual TLS. If it can report
+// changes (as *mtls.Manager does), live connections are re-checked on every
+// revocation or CA rotation.
 func (e *Engine) SetClientAuth(a ClientAuthority) {
 	e.mu.Lock()
 	e.clientAuth = a
 	e.mu.Unlock()
+	if n, ok := a.(interface{ OnChange(func()) }); ok {
+		n.OnChange(e.RecheckClients)
+	}
+}
+
+// ClientAuth returns the authority installed with SetClientAuth, or nil.
+func (e *Engine) ClientAuth() ClientAuthority {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.clientAuth
 }
 
 func NewEngine(cfgMgr *config.Manager, logger *slog.Logger) *Engine {
@@ -77,12 +105,15 @@ func NewEngine(cfgMgr *config.Manager, logger *slog.Logger) *Engine {
 		tlsCerts:  make(map[string]*tls.Certificate),
 		logger:    logger,
 		configMgr: cfgMgr,
+		live:      make(map[*liveClient]struct{}),
 	}
 
 	e.loadRoutes(cfgMgr.Get())
 	cfgMgr.OnChange(func(cfg *config.Config) {
 		e.loadRoutes(cfg)
 		e.logger.Info("proxy routes reloaded", "count", len(cfg.Routes))
+		// Allow-lists, modes or routes may have changed.
+		e.RecheckClients()
 	})
 
 	return e
@@ -169,17 +200,80 @@ func (e *Engine) matchRoute(host, path string) *config.ProxyRoute {
 		if r.Domain != host {
 			continue
 		}
-		if r.PathPrefix == "" || strings.HasPrefix(path, r.PathPrefix) {
+		if prefixMatches(path, r.PathPrefix) {
 			return r
 		}
 	}
 	return nil
 }
 
+// prefixMatches reports whether path falls under prefix. Matching is on
+// segment boundaries ("/admin" matches "/admin", "/admin/x" and "/admin;x"
+// but not "/administrator") and ignores case, so that "/ADMIN" cannot reach
+// a case-insensitive backend through a less protected route.
+func prefixMatches(path, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	if len(path) < len(prefix) || !strings.EqualFold(path[:len(prefix)], prefix) {
+		return false
+	}
+	if len(path) == len(prefix) || strings.HasSuffix(prefix, "/") {
+		return true
+	}
+	c := path[len(prefix)]
+	return c == '/' || c == ';'
+}
+
+// unsafePathReason returns why a request path is refused, or "" if it is
+// acceptable. Backends normalise dot-segments, duplicate slashes, encoded
+// separators and backslashes differently from ProxyGate's prefix matching;
+// refusing them keeps a request from being routed as one path and served as
+// another (e.g. "/x/../admin" bypassing a client-certificate requirement on
+// "/admin").
+func unsafePathReason(u *url.URL) string {
+	if !strings.HasPrefix(u.Path, "/") {
+		return "" // "*" (OPTIONS) or empty: nothing to match
+	}
+	for _, p := range []string{strings.ToLower(u.EscapedPath()), strings.ToLower(u.Path)} {
+		for _, enc := range []string{"%2e", "%2f", "%5c", "%00"} {
+			if strings.Contains(p, enc) {
+				return "encoded dot, slash, backslash or NUL in path"
+			}
+		}
+	}
+	if strings.ContainsRune(u.Path, '\\') {
+		return "backslash in path"
+	}
+	if strings.Contains(u.Path, "//") {
+		return "empty path segment"
+	}
+	for _, r := range u.Path {
+		if r < 0x20 || r == 0x7f {
+			return "control character in path"
+		}
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if i := strings.IndexByte(seg, ';'); i >= 0 {
+			seg = seg[:i] // Tomcat-style "..;" is a dot-segment too
+		}
+		if seg == "." || seg == ".." {
+			return "dot-segment in path"
+		}
+	}
+	return ""
+}
+
 func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host, _, err := net.SplitHostPort(r.Host)
 	if err != nil {
 		host = r.Host
+	}
+
+	if reason := unsafePathReason(r.URL); reason != "" {
+		e.logger.Warn("refused request path", "host", host, "path", r.URL.EscapedPath(), "remote", r.RemoteAddr, "reason", reason)
+		http.Error(w, "400 Bad Request - malformed path", http.StatusBadRequest)
+		return
 	}
 
 	e.mu.RLock()
@@ -200,16 +294,35 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var client *ClientIdentity
+	var client *mtls.Client
 	if route.MTLSRequired(mtlsGlobal) {
-		id, reason := e.authorizeClient(r, route)
-		if id == nil {
-			e.logger.Warn("client certificate rejected",
-				"domain", host, "path", r.URL.Path, "remote", r.RemoteAddr, "reason", reason)
-			http.Error(w, "403 Forbidden - "+reason, http.StatusForbidden)
+		// A connection set up for another name (HTTP/2 coalescing across a
+		// shared certificate) was never asked for a client certificate. 421
+		// makes the browser retry on a connection of its own.
+		if r.TLS != nil && !strings.EqualFold(strings.TrimSuffix(r.TLS.ServerName, "."), host) {
+			http.Error(w, "421 Misdirected Request", http.StatusMisdirectedRequest)
 			return
 		}
-		client = id
+		id, err := e.authorizeClient(r, route)
+		if err != nil {
+			// The reason goes to the log only: it would tell an unauthenticated
+			// visitor whether a certificate is revoked, unknown, etc.
+			e.logger.Warn("client certificate rejected",
+				"domain", host, "path", r.URL.Path, "remote", r.RemoteAddr, "reason", err)
+			http.Error(w, "403 Forbidden - a valid client certificate is required", http.StatusForbidden)
+			return
+		}
+		client = &id
+
+		ctx, cancel := context.WithCancel(r.Context())
+		lc := &liveClient{routeID: route.ID, cert: r.TLS.PeerCertificates[0], cancel: cancel}
+		e.trackLive(lc)
+		defer func() {
+			e.untrackLive(lc)
+			cancel()
+		}()
+		r = r.WithContext(ctx)
+		w = &hijackTracker{ResponseWriter: w, lc: lc}
 	}
 
 	targetURL := &url.URL{
@@ -229,9 +342,15 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	originalDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		originalDirector(req)
-		for _, h := range clientCertHeaders {
-			req.Header.Del(h)
+		for name := range req.Header {
+			if isClientCertHeader(name) {
+				delete(req.Header, name)
+			}
 		}
+		// Hop-by-hop headers are removed after the Director runs, using the
+		// names listed in Connection. Drop our own headers from that list so
+		// a client cannot make the proxy strip the identity it sets.
+		protectFromConnection(req.Header)
 		if client != nil {
 			req.Header.Set(HeaderClientID, client.ID)
 			req.Header.Set(HeaderClientCN, client.Name)
@@ -292,6 +411,24 @@ func (e *Engine) Start(cfg *config.Config) error {
 	// Remember the HTTPS port for on-demand startup
 	e.httpsPort = cfg.Server.HTTPSPort
 
+	// Periodically re-authorize live mTLS connections (catches expiry).
+	ctx, cancel := context.WithCancel(context.Background())
+	e.mu.Lock()
+	e.stopRecheck = cancel
+	e.mu.Unlock()
+	go func() {
+		t := time.NewTicker(recheckInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				e.RecheckClients()
+			}
+		}
+	}()
+
 	// Start HTTPS server if any routes have TLS
 	hasTLS := false
 	for _, route := range cfg.Routes {
@@ -309,38 +446,176 @@ func (e *Engine) Start(cfg *config.Config) error {
 }
 
 // authorizeClient checks the client certificate on r for a route that
-// requires one. It returns the identity, or nil and a reason safe to show
-// the client.
-func (e *Engine) authorizeClient(r *http.Request, route *config.ProxyRoute) (*ClientIdentity, string) {
+// requires one. The error explains why for the log; it is not shown to the
+// client.
+func (e *Engine) authorizeClient(r *http.Request, route *config.ProxyRoute) (mtls.Client, error) {
 	if r.TLS == nil {
-		return nil, "this route requires a client certificate, which needs HTTPS: enable TLS on the route"
+		return mtls.Client{}, fmt.Errorf("route requires a client certificate but is served over plain HTTP: enable TLS on it")
+	}
+	if len(r.TLS.PeerCertificates) == 0 {
+		return mtls.Client{}, fmt.Errorf("no client certificate presented")
 	}
 	e.mu.RLock()
 	ca := e.clientAuth
 	e.mu.RUnlock()
+	return checkClientCert(ca, r.TLS.PeerCertificates[0], route)
+}
+
+// checkClientCert applies the authority and the route's allow-list.
+func checkClientCert(ca ClientAuthority, cert *x509.Certificate, route *config.ProxyRoute) (mtls.Client, error) {
 	if ca == nil {
-		return nil, "client certificates are not available"
+		return mtls.Client{}, fmt.Errorf("client certificate authority not configured")
 	}
-	if len(r.TLS.PeerCertificates) == 0 {
-		return nil, "a client certificate is required"
-	}
-	id, err := ca.Authorize(r.TLS.PeerCertificates[0])
+	id, err := ca.Authorize(cert)
 	if err != nil {
-		return nil, "client certificate not accepted: " + err.Error()
+		return mtls.Client{}, err
 	}
 	if len(route.MTLSAllowedClients) > 0 {
-		allowed := false
 		for _, a := range route.MTLSAllowedClients {
 			if a == id.ID {
-				allowed = true
-				break
+				return id, nil
 			}
 		}
-		if !allowed {
-			return nil, "this client certificate is not allowed on this route"
+		return mtls.Client{}, fmt.Errorf("client %s (%s) is not on this route's allow-list", id.ID, id.Name)
+	}
+	return id, nil
+}
+
+// protectFromConnection removes identity and forwarding header names from
+// the Connection header, keeping legitimate tokens such as "Upgrade".
+func protectFromConnection(h http.Header) {
+	vals := h.Values("Connection")
+	if len(vals) == 0 {
+		return
+	}
+	var keep []string
+	for _, v := range vals {
+		for _, tok := range strings.Split(v, ",") {
+			t := strings.TrimSpace(tok)
+			if t == "" {
+				continue
+			}
+			n := normalizeHeaderName(t)
+			if strings.HasPrefix(n, "x-client-cert") || strings.HasPrefix(n, "x-forwarded-") {
+				continue
+			}
+			keep = append(keep, t)
 		}
 	}
-	return &id, ""
+	h.Del("Connection")
+	if len(keep) > 0 {
+		h.Set("Connection", strings.Join(keep, ", "))
+	}
+}
+
+// liveClient is one in-flight request admitted with a client certificate.
+type liveClient struct {
+	routeID string
+	cert    *x509.Certificate
+	cancel  context.CancelFunc
+
+	mu     sync.Mutex
+	conns  []net.Conn // connections hijacked for WebSocket upgrades
+	closed bool
+}
+
+// disconnect cancels the request and closes any hijacked connection.
+func (lc *liveClient) disconnect() {
+	lc.cancel()
+	lc.mu.Lock()
+	lc.closed = true
+	conns := lc.conns
+	lc.conns = nil
+	lc.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (lc *liveClient) addConn(c net.Conn) {
+	lc.mu.Lock()
+	closed := lc.closed
+	if !closed {
+		lc.conns = append(lc.conns, c)
+	}
+	lc.mu.Unlock()
+	if closed {
+		_ = c.Close()
+	}
+}
+
+// hijackTracker records connections hijacked by the reverse proxy (WebSocket
+// upgrades) so they can be closed when the client loses its authorization.
+// Flush and other optional interfaces are reached through Unwrap.
+type hijackTracker struct {
+	http.ResponseWriter
+	lc *liveClient
+}
+
+func (t *hijackTracker) Unwrap() http.ResponseWriter { return t.ResponseWriter }
+
+func (t *hijackTracker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	c, rw, err := http.NewResponseController(t.ResponseWriter).Hijack()
+	if err == nil {
+		t.lc.addConn(c)
+	}
+	return c, rw, err
+}
+
+func (e *Engine) trackLive(lc *liveClient) {
+	e.liveMu.Lock()
+	if e.live == nil {
+		e.live = make(map[*liveClient]struct{})
+	}
+	e.live[lc] = struct{}{}
+	e.liveMu.Unlock()
+}
+
+func (e *Engine) untrackLive(lc *liveClient) {
+	e.liveMu.Lock()
+	delete(e.live, lc)
+	e.liveMu.Unlock()
+}
+
+// RecheckClients re-authorizes every live request admitted with a client
+// certificate and cuts those that no longer pass: revoked or expired
+// certificates, a rotated CA, a changed allow-list, or a removed or disabled
+// route. It runs on revocation, CA rotation, config changes and on a timer.
+func (e *Engine) RecheckClients() {
+	e.mu.RLock()
+	ca := e.clientAuth
+	global := e.mtlsGlobal
+	byID := make(map[string]*config.ProxyRoute, len(e.routes))
+	for _, r := range e.routes {
+		byID[r.ID] = r
+	}
+	e.mu.RUnlock()
+
+	e.liveMu.Lock()
+	live := make([]*liveClient, 0, len(e.live))
+	for lc := range e.live {
+		live = append(live, lc)
+	}
+	e.liveMu.Unlock()
+
+	for _, lc := range live {
+		route, ok := byID[lc.routeID]
+		var err error
+		switch {
+		case !ok:
+			err = fmt.Errorf("route removed or disabled")
+		case !route.MTLSRequired(global):
+			continue // no longer protected: nothing to enforce
+		default:
+			_, err = checkClientCert(ca, lc.cert, route)
+		}
+		if err != nil {
+			e.logger.Warn("closing connection: client certificate no longer accepted",
+				"route", lc.routeID, "client_cn", lc.cert.Subject.CommonName, "reason", err)
+			lc.disconnect()
+			e.untrackLive(lc)
+		}
+	}
 }
 
 // configForClient asks for a client certificate only on domains where a
@@ -378,6 +653,10 @@ func (e *Engine) baseTLSConfig() *tls.Config {
 	return &tls.Config{
 		GetCertificate: e.getCertificate,
 		MinVersion:     tls.VersionTLS12,
+		// Set explicitly: net/http adds these only to the listener's own
+		// config, not to the per-client configs returned for mTLS domains,
+		// which would otherwise fall back to HTTP/1.1.
+		NextProtos: []string{"h2", "http/1.1"},
 		CipherSuites: []uint16{
 			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
 			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
@@ -438,6 +717,13 @@ func (e *Engine) EnsureHTTPSStarted() {
 
 func (e *Engine) Stop(ctx context.Context) error {
 	var errs []error
+
+	e.mu.Lock()
+	if e.stopRecheck != nil {
+		e.stopRecheck()
+		e.stopRecheck = nil
+	}
+	e.mu.Unlock()
 
 	if e.httpServer != nil {
 		if err := e.httpServer.Shutdown(ctx); err != nil {

@@ -2,7 +2,6 @@ package api
 
 import (
 	"crypto/rand"
-	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -14,24 +13,23 @@ import (
 
 	"github.com/gcis/proxygate/internal/config"
 	"github.com/gcis/proxygate/internal/mtls"
-	"github.com/gcis/proxygate/internal/proxy"
 )
 
-// mtlsAuthority adapts the mtls manager to the proxy engine's interface.
-type mtlsAuthority struct{ m *mtls.Manager }
+// minP12Password is the shortest password accepted when the caller chooses
+// one. The legacy (3DES, 1 MAC iteration) format is cheap to brute-force, so
+// a short chosen password would protect the private key poorly.
+const minP12Password = 12
 
-func (a mtlsAuthority) Pool() *x509.CertPool { return a.m.Pool() }
-
-func (a mtlsAuthority) Authorize(cert *x509.Certificate) (proxy.ClientIdentity, error) {
-	c, err := a.m.Authorize(cert)
-	if err != nil {
-		return proxy.ClientIdentity{}, err
-	}
-	return proxy.ClientIdentity{ID: c.ID, Name: c.Name, Serial: c.Serial, Fingerprint: c.Fingerprint}, nil
-}
-
-// initMTLS loads the client CA from data/mtls and hands it to the engine.
+// initMTLS uses the client CA already installed in the proxy engine (as
+// main does, before the proxy starts) or, failing that, loads one from
+// data/mtls and installs it, so the two always share a single manager.
 func (s *Server) initMTLS() {
+	if s.engine != nil {
+		if m, ok := s.engine.ClientAuth().(*mtls.Manager); ok && m != nil {
+			s.mtls = m
+			return
+		}
+	}
 	m, err := mtls.New(filepath.Join(s.dataDir, "mtls"))
 	if err != nil {
 		s.logger.Error("client CA state could not be loaded; routes requiring client certificates will reject every request",
@@ -39,7 +37,7 @@ func (s *Server) initMTLS() {
 	}
 	s.mtls = m
 	if s.engine != nil {
-		s.engine.SetClientAuth(mtlsAuthority{m})
+		s.engine.SetClientAuth(m)
 	}
 }
 
@@ -87,6 +85,38 @@ func (s *Server) mtlsClientViews() []mtlsClientView {
 // mtlsCoverage lists, for the given global mode, which enabled routes
 // require a client certificate and which of those cannot be reached because
 // they are not served over HTTPS.
+// staleAllowLists lists routes whose allow-list names certificates that are
+// revoked, expired or unknown (e.g. after a CA rotation). Those entries no
+// longer admit anyone; a list made only of them locks the route.
+func (s *Server) staleAllowLists(cfg *config.Config) []map[string]interface{} {
+	now := time.Now()
+	out := []map[string]interface{}{}
+	for _, r := range cfg.Routes {
+		if len(r.MTLSAllowedClients) == 0 {
+			continue
+		}
+		var stale []string
+		usable := 0
+		for _, id := range r.MTLSAllowedClients {
+			c, ok := s.mtls.Client(id)
+			if !ok || c.Revoked || c.Expired(now) {
+				stale = append(stale, id)
+			} else {
+				usable++
+			}
+		}
+		if len(stale) > 0 {
+			out = append(out, map[string]interface{}{
+				"route_id": r.ID,
+				"route":    r.Domain + r.PathPrefix,
+				"stale":    stale,
+				"locked":   usable == 0,
+			})
+		}
+	}
+	return out
+}
+
 func mtlsCoverage(cfg *config.Config) (protected, httpOnly []string) {
 	for _, r := range cfg.Routes {
 		if !r.Enabled || !r.MTLSRequired(cfg.MTLS) {
@@ -109,11 +139,12 @@ func (s *Server) handleMTLSStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	protected, httpOnly := mtlsCoverage(cfg)
 	resp := map[string]interface{}{
-		"mode":             mode,
-		"ca":               s.mtls.CAInfo(),
-		"clients":          s.mtlsClientViews(),
-		"protected_routes": nonNil(protected),
-		"http_only_routes": nonNil(httpOnly),
+		"mode":              mode,
+		"ca":                s.mtls.CAInfo(),
+		"clients":           s.mtlsClientViews(),
+		"protected_routes":  nonNil(protected),
+		"http_only_routes":  nonNil(httpOnly),
+		"stale_allow_lists": s.staleAllowLists(cfg),
 	}
 	if err := s.mtls.LoadError(); err != nil {
 		resp["error"] = err.Error()
@@ -145,7 +176,7 @@ func (s *Server) handleUpdateMTLSConfig(w http.ResponseWriter, r *http.Request) 
 		// Requiring certificates before a CA exists would lock everyone out
 		// with no way to issue one, so create it now.
 		if err := s.mtls.EnsureCA(); err != nil {
-			jsonError(w, http.StatusInternalServerError, err.Error())
+			writeMTLSError(w, err)
 			return
 		}
 	}
@@ -175,6 +206,7 @@ func (s *Server) handleCreateMTLSCA(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRotateMTLSCA(w http.ResponseWriter, r *http.Request) {
 	if err := s.mtls.RotateCA(); err != nil {
+		s.logger.Error("client CA rotation failed", "error", err)
 		writeMTLSError(w, err)
 		return
 	}
@@ -192,7 +224,7 @@ func (s *Server) handleDownloadMTLSCA(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/x-pem-file")
 	w.Header().Set("Content-Disposition", `attachment; filename="proxygate-client-ca.crt"`)
 	w.Header().Set("Cache-Control", "no-store")
-	w.Write(data)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleIssueMTLSClient(w http.ResponseWriter, r *http.Request) {
@@ -208,11 +240,22 @@ func (s *Server) handleIssueMTLSClient(w http.ResponseWriter, r *http.Request) {
 	}
 	maxDays := int(mtls.MaxClientValidity.Hours() / 24)
 	if req.ValidityDays < 0 || req.ValidityDays > maxDays {
-		jsonError(w, http.StatusBadRequest, fmt.Sprintf("validity_days must be between 1 and %d", maxDays))
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf("validity_days must be between 1 and %d (0 or omitted means 365)", maxDays))
 		return
 	}
 	if len(req.Password) > 128 {
 		jsonError(w, http.StatusBadRequest, "password is too long")
+		return
+	}
+	if req.Password != "" && len([]rune(req.Password)) < minP12Password {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf("password must be at least %d characters, or leave it empty to generate one", minP12Password))
+		return
+	}
+	// The response carries a private key and its password; under
+	// require_secure_login it must not cross the network in plain HTTP.
+	if s.security.RequireSecureLogin && transportOf(r).passwordOverNetworkUnencrypted() {
+		jsonError(w, http.StatusForbidden,
+			"issuing client certificates over plain HTTP is disabled (security.require_secure_login); use HTTPS or connect from localhost")
 		return
 	}
 	password := req.Password

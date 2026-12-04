@@ -72,6 +72,52 @@ type MTLSConfig struct {
 	Mode string `json:"mode,omitempty"`
 }
 
+// NormalizeMTLSMode canonicalises a mode read from the config file. Case and
+// surrounding space are ignored and "inherit" means "" (routes only). An
+// unrecognised value fails closed: it is treated as "require" and reported,
+// so a typo such as "required" never leaves a route public.
+func NormalizeMTLSMode(raw string, route bool) (mode string, known bool) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case MTLSOff, MTLSRequire:
+		return v, true
+	case "":
+		if route {
+			return "", true
+		}
+		return MTLSOff, true
+	case "inherit":
+		if route {
+			return "", true
+		}
+	}
+	return MTLSRequire, false
+}
+
+// normalizeMTLS canonicalises every mTLS value in cfg and returns a warning
+// for each unrecognised one.
+func normalizeMTLS(cfg *Config) []string {
+	var warnings []string
+	if mode, ok := NormalizeMTLSMode(cfg.MTLS.Mode, false); ok {
+		if mode == MTLSOff {
+			mode = ""
+		}
+		cfg.MTLS.Mode = mode
+	} else {
+		warnings = append(warnings, fmt.Sprintf("mtls.mode %q is not \"off\" or \"require\"; treating it as \"require\"", cfg.MTLS.Mode))
+		cfg.MTLS.Mode = mode
+	}
+	for i := range cfg.Routes {
+		r := &cfg.Routes[i]
+		mode, ok := NormalizeMTLSMode(r.MTLS, true)
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("route %s (%s): mtls %q is not \"inherit\", \"off\" or \"require\"; treating it as \"require\"", r.ID, r.Domain, r.MTLS))
+		}
+		r.MTLS = mode
+	}
+	return warnings
+}
+
 // MTLSRequired reports whether the route requires a client certificate,
 // taking the global default into account.
 func (r ProxyRoute) MTLSRequired(global MTLSConfig) bool {
@@ -105,6 +151,18 @@ type Manager struct {
 	// save does not destroy them; secretsErr explains why.
 	stash      map[string]string
 	secretsErr error
+
+	// warnings lists problems found in the file at the last load that were
+	// corrected in memory (for the log).
+	warnings []string
+}
+
+// Warnings returns problems found in the config file at the last load that
+// were corrected in memory, e.g. an unknown mTLS mode.
+func (m *Manager) Warnings() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]string(nil), m.warnings...)
 }
 
 func DefaultConfig() *Config {
@@ -162,6 +220,7 @@ func (m *Manager) load() error {
 	// In memory, sensitive fields are always plaintext. Encrypted fields are
 	// decrypted here; plaintext ones are encrypted on disk by the save below.
 	m.decryptLoaded(cfg)
+	m.warnings = normalizeMTLS(cfg)
 	migrate := m.secretsErr == nil && cfg.Security.EncryptSecretsEnabled() && hasSensitivePlaintextFields(cfg)
 
 	m.config = cfg
@@ -303,7 +362,8 @@ var (
 
 // routeKey normalises the (domain, path prefix) pair used for collision checks.
 func routeKey(r ProxyRoute) string {
-	return strings.ToLower(strings.TrimSpace(r.Domain)) + "\x00" + strings.TrimSpace(r.PathPrefix)
+	// Prefixes match case-insensitively in the proxy, so they collide that way too.
+	return strings.ToLower(strings.TrimSpace(r.Domain)) + "\x00" + strings.ToLower(strings.TrimSpace(r.PathPrefix))
 }
 
 func hasCollision(routes []ProxyRoute, candidate ProxyRoute, excludeID string) bool {

@@ -1,6 +1,7 @@
 package proxy_test
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,13 +10,18 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,14 +30,6 @@ import (
 	"github.com/gcis/proxygate/internal/mtls"
 	"github.com/gcis/proxygate/internal/proxy"
 )
-
-type testAuthority struct{ m *mtls.Manager }
-
-func (a testAuthority) Pool() *x509.CertPool { return a.m.Pool() }
-func (a testAuthority) Authorize(c *x509.Certificate) (proxy.ClientIdentity, error) {
-	cl, err := a.m.Authorize(c)
-	return proxy.ClientIdentity{ID: cl.ID, Name: cl.Name, Serial: cl.Serial, Fingerprint: cl.Fingerprint}, err
-}
 
 // serverCert writes a self-signed server certificate for names and returns
 // the file paths and a pool trusting it.
@@ -79,27 +77,85 @@ type mtlsHarness struct {
 	mgr       *config.Manager
 }
 
-// get performs an HTTPS request with SNI and Host set to host, presenting
-// cert if non-nil. It reports whether the server asked for a certificate.
-func (h *mtlsHarness) get(host, path string, cert *tls.Certificate, hdr map[string]string) (int, string, bool) {
-	h.t.Helper()
-	var asked atomic.Bool
-	tc := &tls.Config{
+// backendHandler echoes the identity headers and path it receives, every
+// header whose name mentions "client" (to catch spoofed variants), and acts
+// as a line-echo server for "Upgrade: echo" requests.
+func backendHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Upgrade") == "echo" {
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n") //nolint:errcheck
+		brw.Flush()                                                                                         //nolint:errcheck
+		for {
+			line, err := brw.ReadString('\n')
+			if err != nil {
+				return
+			}
+			brw.WriteString(line) //nolint:errcheck
+			brw.Flush()           //nolint:errcheck
+		}
+	}
+	if r.URL.Path == "/stream" {
+		// Long-lived streaming response (like SSE) until the request ends.
+		w.WriteHeader(http.StatusOK)
+		for {
+			if _, err := io.WriteString(w, "tick\n"); err != nil {
+				return
+			}
+			http.NewResponseController(w).Flush() //nolint:errcheck
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}
+	var extra []string
+	for name, v := range r.Header {
+		if strings.Contains(strings.ToLower(name), "client") && !legitIdentityHeaders[name] {
+			extra = append(extra, name+"="+strings.Join(v, ","))
+		}
+	}
+	sort.Strings(extra)
+	fmt.Fprintf(w, "ok cn=%s id=%s path=%s extra=%v", r.Header.Get(proxy.HeaderClientCN), r.Header.Get(proxy.HeaderClientID), r.URL.Path, extra)
+}
+
+// legitIdentityHeaders are the exact names ProxyGate sets; anything else
+// mentioning "client" reaching the backend is a leak.
+var legitIdentityHeaders = map[string]bool{
+	proxy.HeaderClientID: true, proxy.HeaderClientCN: true,
+	proxy.HeaderClientSerial: true, proxy.HeaderClientFingerprint: true,
+}
+
+func (h *mtlsHarness) clientConfig(serverName string, cert *tls.Certificate, asked *atomic.Bool) *tls.Config {
+	return &tls.Config{
 		RootCAs:    h.pool,
-		ServerName: host,
+		ServerName: serverName,
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			asked.Store(true)
+			if asked != nil {
+				asked.Store(true)
+			}
 			if cert == nil {
 				return &tls.Certificate{}, nil
 			}
 			return cert, nil
 		},
 	}
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tc, DisableKeepAlives: true}}
+}
+
+// get performs an HTTPS request with SNI and Host set to host, presenting
+// cert if non-nil. It reports whether the server asked for a certificate.
+func (h *mtlsHarness) get(host, path string, cert *tls.Certificate, hdr map[string]string) (int, string, bool) {
+	h.t.Helper()
+	var asked atomic.Bool
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: h.clientConfig(host, cert, &asked), DisableKeepAlives: true}}
 	req, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+strconv.Itoa(h.httpsPort)+path, nil)
 	req.Host = host
 	for k, v := range hdr {
-		req.Header.Set(k, v)
+		req.Header[k] = []string{v} // raw names, so non-canonical spellings are sent as-is
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -110,11 +166,28 @@ func (h *mtlsHarness) get(host, path string, cert *tls.Certificate, hdr map[stri
 	return resp.StatusCode, string(body), asked.Load()
 }
 
+// raw sends a request line with exactly the given target over TLS, so paths
+// reach the proxy byte for byte (no client-side cleaning or escaping).
+func (h *mtlsHarness) raw(host, target string, cert *tls.Certificate) (int, string) {
+	h.t.Helper()
+	conn, err := tls.Dial("tcp", "127.0.0.1:"+strconv.Itoa(h.httpsPort), h.clientConfig(host, cert, nil))
+	if err != nil {
+		h.t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", target, host)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		h.t.Fatalf("GET %s: %v", target, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+
 func newMTLSHarness(t *testing.T, routes func(certFile, keyFile string, bport int) []config.ProxyRoute) *mtlsHarness {
 	t.Helper()
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, "ok cn="+r.Header.Get(proxy.HeaderClientCN)+" id="+r.Header.Get(proxy.HeaderClientID)) //nolint:errcheck
-	}))
+	backend := httptest.NewServer(http.HandlerFunc(backendHandler))
 	t.Cleanup(backend.Close)
 
 	certFile, keyFile, pool := serverCert(t, "secure.test", "open.test")
@@ -136,7 +209,7 @@ func newMTLSHarness(t *testing.T, routes func(certFile, keyFile string, bport in
 		t.Fatal(err)
 	}
 	engine := proxy.NewEngine(mgr, silentLogger())
-	engine.SetClientAuth(testAuthority{h.ca})
+	engine.SetClientAuth(h.ca) // the real manager, as main wires it
 	if err := engine.Start(mgr.Get()); err != nil {
 		t.Fatal(err)
 	}
@@ -155,6 +228,10 @@ func tlsRoute(id, domain, prefix, certFile, keyFile string, bport int, mode stri
 		Enabled: true, TLSEnabled: true, CertFile: certFile, KeyFile: keyFile, MTLS: mode}
 }
 
+func okBody(cn, id, path string) string {
+	return fmt.Sprintf("ok cn=%s id=%s path=%s extra=[]", cn, id, path)
+}
+
 func TestMTLS_RouteLevelEnforcement(t *testing.T) {
 	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
 		return []config.ProxyRoute{
@@ -165,25 +242,17 @@ func TestMTLS_RouteLevelEnforcement(t *testing.T) {
 	good, _ := h.ca.Issue("alice", 0)
 	goodPair := tlsPair(t, good)
 
-	// No certificate → 403 on the protected domain.
-	if code, _, asked := h.get("secure.test", "/", nil, nil); code != http.StatusForbidden || !asked {
+	code, body, asked := h.get("secure.test", "/", nil, nil)
+	if code != http.StatusForbidden || !asked {
 		t.Errorf("no cert: code=%d asked=%v", code, asked)
 	}
+	if strings.Contains(body, "revoked") || strings.Contains(body, "registry") {
+		t.Errorf("403 must not explain the reason to the client: %q", body)
+	}
 
-	// Valid certificate → proxied, identity forwarded.
-	code, body, _ := h.get("secure.test", "/", &goodPair, nil)
-	if code != http.StatusOK || body != "ok cn=alice id="+good.Client.ID {
+	code, body, _ = h.get("secure.test", "/", &goodPair, nil)
+	if code != http.StatusOK || body != okBody("alice", good.Client.ID, "/") {
 		t.Errorf("valid cert: %d %q", code, body)
-	}
-
-	// Forged identity headers are stripped and replaced.
-	_, body, _ = h.get("secure.test", "/", &goodPair, map[string]string{proxy.HeaderClientCN: "root"})
-	if body != "ok cn=alice id="+good.Client.ID {
-		t.Errorf("forged header leaked: %q", body)
-	}
-	_, body, _ = h.get("open.test", "/", nil, map[string]string{proxy.HeaderClientCN: "root", proxy.HeaderClientID: "x"})
-	if body != "ok cn= id=" {
-		t.Errorf("forged header on open route leaked: %q", body)
 	}
 
 	// A domain with no mTLS route never asks for a certificate.
@@ -191,22 +260,62 @@ func TestMTLS_RouteLevelEnforcement(t *testing.T) {
 		t.Errorf("open domain: code=%d asked=%v", code, asked)
 	}
 
-	// Revocation applies immediately.
+	// Revocation applies to the next request.
 	if _, err := h.ca.Revoke(good.Client.ID); err != nil {
 		t.Fatal(err)
 	}
 	if code, _, _ := h.get("secure.test", "/", &goodPair, nil); code != http.StatusForbidden {
 		t.Errorf("revoked cert: code=%d", code)
 	}
+}
 
-	// SNI for the open domain with Host of the protected one: no cert was
-	// requested, so the request must be refused rather than slip through.
+func TestMTLS_ForgedIdentityHeadersStripped(t *testing.T) {
+	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
+		return []config.ProxyRoute{
+			tlsRoute("secure", "secure.test", "", cf, kf, bport, config.MTLSRequire),
+			tlsRoute("open", "open.test", "", cf, kf, bport, ""),
+		}
+	})
+	alice, _ := h.ca.Issue("alice", 0)
+	pair := tlsPair(t, alice)
+	forged := map[string]string{
+		"X-Client-Cert-Cn":    "root",
+		"x-client-cert-id":    "forged",
+		"X_Client_Cert_Id":    "forged",
+		"X_CLIENT_CERT_CN":    "root",
+		"X-Client-Cert-Extra": "forged",
+	}
+
+	// On an open route every spelling is removed.
+	_, body, _ := h.get("open.test", "/", nil, forged)
+	if body != okBody("", "", "/") {
+		t.Errorf("forged headers on open route leaked: %q", body)
+	}
+	// On an mTLS route they are replaced by the real identity.
+	_, body, _ = h.get("secure.test", "/", &pair, forged)
+	if body != okBody("alice", alice.Client.ID, "/") {
+		t.Errorf("forged headers on mTLS route leaked: %q", body)
+	}
+	// Listing the identity headers in Connection must not strip them.
+	_, body, _ = h.get("secure.test", "/", &pair, map[string]string{
+		"Connection": "X-Client-Cert-Id, X-Client-Cert-Cn, x_client_cert_serial, keep-alive",
+	})
+	if body != okBody("alice", alice.Client.ID, "/") {
+		t.Errorf("Connection header stripped the identity: %q", body)
+	}
+}
+
+func TestMTLS_SNIHostMismatchIsMisdirected(t *testing.T) {
+	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
+		return []config.ProxyRoute{
+			tlsRoute("secure", "secure.test", "", cf, kf, bport, config.MTLSRequire),
+			tlsRoute("open", "open.test", "", cf, kf, bport, ""),
+		}
+	})
 	bob, _ := h.ca.Issue("bob", 0)
 	bobPair := tlsPair(t, bob)
 	var asked atomic.Bool
-	tc := &tls.Config{RootCAs: h.pool, ServerName: "open.test", Certificates: []tls.Certificate{bobPair},
-		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { asked.Store(true); return &bobPair, nil }}
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tc, DisableKeepAlives: true}}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: h.clientConfig("open.test", &bobPair, &asked), DisableKeepAlives: true}}
 	req, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+strconv.Itoa(h.httpsPort)+"/", nil)
 	req.Host = "secure.test"
 	resp, err := client.Do(req)
@@ -214,8 +323,29 @@ func TestMTLS_RouteLevelEnforcement(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Errorf("SNI/Host mismatch: code=%d", resp.StatusCode)
+	if asked.Load() {
+		t.Error("the open domain's handshake must not request a client certificate")
+	}
+	if resp.StatusCode != http.StatusMisdirectedRequest {
+		t.Errorf("SNI/Host mismatch: code=%d, want 421 so browsers retry on a new connection", resp.StatusCode)
+	}
+}
+
+func TestMTLS_HTTP2OnMTLSDomain(t *testing.T) {
+	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
+		return []config.ProxyRoute{tlsRoute("secure", "secure.test", "", cf, kf, bport, config.MTLSRequire)}
+	})
+	alice, _ := h.ca.Issue("alice", 0)
+	pair := tlsPair(t, alice)
+	tc := h.clientConfig("secure.test", &pair, nil)
+	tc.NextProtos = []string{"h2", "http/1.1"}
+	conn, err := tls.Dial("tcp", "127.0.0.1:"+strconv.Itoa(h.httpsPort), tc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if p := conn.ConnectionState().NegotiatedProtocol; p != "h2" {
+		t.Errorf("ALPN on mTLS domain = %q, want h2", p)
 	}
 }
 
@@ -226,33 +356,33 @@ func TestMTLS_CertificateFromOtherCARejectedAtHandshake(t *testing.T) {
 	other, _ := mtls.New(filepath.Join(t.TempDir(), "other"))
 	foreign, _ := other.Issue("mallory", 0)
 	pair := tlsPair(t, foreign)
-	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true, TLSClientConfig: &tls.Config{
-		RootCAs: h.pool, ServerName: "secure.test",
-		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &pair, nil },
-	}}}
-	req, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+strconv.Itoa(h.httpsPort)+"/", nil)
-	req.Host = "secure.test"
-	resp, err := client.Do(req)
+	conn, err := tls.Dial("tcp", "127.0.0.1:"+strconv.Itoa(h.httpsPort), h.clientConfig("secure.test", &pair, nil))
 	if err == nil {
-		resp.Body.Close()
-		t.Fatalf("foreign certificate must fail, got %d", resp.StatusCode)
+		// TLS 1.3: the client learns of the rejection on its first read.
+		fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: secure.test\r\n\r\n")
+		_, err = conn.Read(make([]byte, 1))
+		conn.Close()
+	}
+	var alert tls.AlertError
+	if err == nil || (!errors.As(err, &alert) && !strings.Contains(err.Error(), "remote error: tls:")) {
+		t.Fatalf("foreign certificate must be refused with a TLS alert, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "certificate") {
+		t.Errorf("expected a certificate alert, got %v", err)
 	}
 }
 
 func TestMTLS_PathPrefixAndAllowList(t *testing.T) {
-	var admin config.ProxyRoute
 	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
-		admin = tlsRoute("admin", "secure.test", "/admin", cf, kf, bport, config.MTLSRequire)
 		return []config.ProxyRoute{
 			tlsRoute("site", "secure.test", "", cf, kf, bport, ""),
-			admin,
+			tlsRoute("admin", "secure.test", "/admin", cf, kf, bport, config.MTLSRequire),
 		}
 	})
 	alice, _ := h.ca.Issue("alice", 0)
 	bob, _ := h.ca.Issue("bob", 0)
 	alicePair, bobPair := tlsPair(t, alice), tlsPair(t, bob)
 
-	// The catch-all route stays public; the certificate request is optional.
 	if code, _, _ := h.get("secure.test", "/", nil, nil); code != http.StatusOK {
 		t.Errorf("public path: %d", code)
 	}
@@ -263,7 +393,6 @@ func TestMTLS_PathPrefixAndAllowList(t *testing.T) {
 		t.Errorf("admin with any valid cert: %d", code)
 	}
 
-	// Restrict /admin to alice.
 	if _, err := h.mgr.ModifyRoute("admin", func(r *config.ProxyRoute) error {
 		r.MTLSAllowedClients = []string{alice.Client.ID}
 		return nil
@@ -276,6 +405,171 @@ func TestMTLS_PathPrefixAndAllowList(t *testing.T) {
 	if code, body, _ := h.get("secure.test", "/admin/x", &alicePair, nil); code != http.StatusOK {
 		t.Errorf("alice on allow list: %d %s", code, body)
 	}
+}
+
+// Regression for the path-normalisation bypass: none of these may reach the
+// backend without a certificate, and none may reach /admin through the
+// public catch-all route.
+func TestMTLS_PathTricksCannotBypass(t *testing.T) {
+	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
+		return []config.ProxyRoute{
+			tlsRoute("site", "secure.test", "", cf, kf, bport, ""),
+			tlsRoute("admin", "secure.test", "/admin", cf, kf, bport, config.MTLSRequire),
+		}
+	})
+	for _, target := range []string{
+		"/x/../admin/secret",
+		"/x/%2e%2e/admin/secret",
+		"/x/%2E%2E/admin/secret",
+		"/x/.%2e/admin/secret",
+		"//admin/secret",
+		"/./admin/secret",
+		"/x/..;/admin/secret",
+		"/admin%2fsecret",
+		"/x/%252e%252e/admin/secret",
+		"/x\\..\\admin/secret",
+		"/x/%5c../admin",
+		"/admin%00",
+	} {
+		if code, body := h.raw("secure.test", target, nil); code != http.StatusBadRequest {
+			t.Errorf("%s: code=%d body=%q, want 400", target, code, body)
+		}
+	}
+	// Case and parameters still land on the protected route.
+	for _, target := range []string{"/ADMIN/secret", "/Admin", "/admin;jsessionid=1"} {
+		if code, _ := h.raw("secure.test", target, nil); code != http.StatusForbidden {
+			t.Errorf("%s: code=%d, want 403 from the mTLS route", target, code)
+		}
+	}
+	// Segment boundaries: /administrator is not under /admin.
+	if code, body := h.raw("secure.test", "/administrator", nil); code != http.StatusOK || !strings.Contains(body, "path=/administrator") {
+		t.Errorf("/administrator: %d %q, want the public route", code, body)
+	}
+}
+
+// dialUpgrade opens an upgraded (WebSocket-style) connection through the
+// proxy and checks it echoes.
+func (h *mtlsHarness) dialUpgrade(cert *tls.Certificate, path string) (net.Conn, *bufio.Reader) {
+	h.t.Helper()
+	conn, err := tls.Dial("tcp", "127.0.0.1:"+strconv.Itoa(h.httpsPort), h.clientConfig("secure.test", cert, nil))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: secure.test\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n", path)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		h.t.Fatalf("upgrade: %v %v", resp, err)
+	}
+	fmt.Fprintf(conn, "ping\n")
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second)) //nolint:errcheck
+	if line, err := br.ReadString('\n'); err != nil || line != "ping\n" {
+		h.t.Fatalf("echo before revoke: %q %v", line, err)
+	}
+	return conn, br
+}
+
+func expectClosed(t *testing.T, what string, conn net.Conn, br *bufio.Reader) {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second)) //nolint:errcheck
+	fmt.Fprintf(conn, "again\n")
+	for {
+		_, err := br.ReadString('\n')
+		if err == nil {
+			continue
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			t.Fatalf("%s: connection still open", what)
+		}
+		return
+	}
+}
+
+func TestMTLS_RevocationClosesLiveConnections(t *testing.T) {
+	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
+		return []config.ProxyRoute{tlsRoute("secure", "secure.test", "", cf, kf, bport, config.MTLSRequire)}
+	})
+	alice, _ := h.ca.Issue("alice", 0)
+	bob, _ := h.ca.Issue("bob", 0)
+	alicePair, bobPair := tlsPair(t, alice), tlsPair(t, bob)
+
+	aConn, aBr := h.dialUpgrade(&alicePair, "/ws")
+	defer aConn.Close()
+	bConn, bBr := h.dialUpgrade(&bobPair, "/ws")
+	defer bConn.Close()
+
+	if _, err := h.ca.Revoke(alice.Client.ID); err != nil {
+		t.Fatal(err)
+	}
+	expectClosed(t, "revoked client's WebSocket", aConn, aBr)
+
+	// Bob is unaffected by Alice's revocation...
+	fmt.Fprintf(bConn, "still\n")
+	bConn.SetReadDeadline(time.Now().Add(2 * time.Second)) //nolint:errcheck
+	if line, err := bBr.ReadString('\n'); err != nil || line != "still\n" {
+		t.Fatalf("other client cut by an unrelated revocation: %q %v", line, err)
+	}
+	// ...but not by a CA rotation.
+	if err := h.ca.RotateCA(); err != nil {
+		t.Fatal(err)
+	}
+	expectClosed(t, "WebSocket after CA rotation", bConn, bBr)
+}
+
+func TestMTLS_RevocationCutsStreamingResponse(t *testing.T) {
+	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
+		return []config.ProxyRoute{tlsRoute("secure", "secure.test", "", cf, kf, bport, config.MTLSRequire)}
+	})
+	alice, _ := h.ca.Issue("alice", 0)
+	pair := tlsPair(t, alice)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: h.clientConfig("secure.test", &pair, nil)}}
+	req, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+strconv.Itoa(h.httpsPort)+"/stream", nil)
+	req.Host = "secure.test"
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	br := bufio.NewReader(resp.Body)
+	if line, err := br.ReadString('\n'); err != nil || line != "tick\n" {
+		t.Fatalf("stream: %q %v", line, err)
+	}
+	if _, err := h.ca.Revoke(alice.Client.ID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := br.ReadString('\n'); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("streaming response still running after revocation")
+	}
+}
+
+func TestMTLS_AllowListChangeClosesLiveConnection(t *testing.T) {
+	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
+		return []config.ProxyRoute{tlsRoute("secure", "secure.test", "", cf, kf, bport, config.MTLSRequire)}
+	})
+	alice, _ := h.ca.Issue("alice", 0)
+	bob, _ := h.ca.Issue("bob", 0)
+	bobPair := tlsPair(t, bob)
+	conn, br := h.dialUpgrade(&bobPair, "/ws")
+	defer conn.Close()
+	if _, err := h.mgr.ModifyRoute("secure", func(r *config.ProxyRoute) error {
+		r.MTLSAllowedClients = []string{alice.Client.ID}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	expectClosed(t, "connection of a client removed from the allow-list", conn, br)
 }
 
 func TestMTLS_GlobalDefaultAndOverride(t *testing.T) {
@@ -306,5 +600,43 @@ func TestMTLS_HTTPOnlyRouteFailsClosed(t *testing.T) {
 	engine.ServeHTTP(w, req)
 	if w.Code != http.StatusForbidden {
 		t.Errorf("HTTP-only route requiring mTLS: %d", w.Code)
+	}
+}
+
+func TestMTLS_NoAuthorityFailsClosed(t *testing.T) {
+	// A route requiring mTLS with no authority installed (never the case in
+	// main, but must still refuse).
+	engine, _ := newTestEngine(t, []config.ProxyRoute{
+		{Domain: "secure.test", TargetHost: "127.0.0.1", TargetPort: 1, Enabled: true, MTLS: config.MTLSRequire},
+	})
+	req := httptest.NewRequest(http.MethodGet, "https://secure.test/", nil)
+	req.TLS = &tls.ConnectionState{ServerName: "secure.test", PeerCertificates: []*x509.Certificate{{}}}
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("no authority: %d", w.Code)
+	}
+}
+
+func TestPathChecks_ApplyToEveryRoute(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(backendHandler))
+	defer backend.Close()
+	engine, _ := newTestEngine(t, []config.ProxyRoute{
+		{Domain: "plain.test", TargetHost: "127.0.0.1", TargetPort: backendPort(t, backend), Enabled: true},
+	})
+	for target, want := range map[string]int{
+		"/ok/path":     http.StatusOK,
+		"/a/../b":      http.StatusBadRequest,
+		"/a//b":        http.StatusBadRequest,
+		"/a/%2e%2e/b":  http.StatusBadRequest,
+		"/file.tar.gz": http.StatusOK,
+		"/..hidden":    http.StatusOK, // not a dot-segment
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://plain.test"+target, nil)
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Errorf("%s: %d, want %d", target, w.Code, want)
+		}
 	}
 }

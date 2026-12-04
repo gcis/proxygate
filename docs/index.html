@@ -76,7 +76,7 @@
                 <div class="cap-grid">
                     <div class="cap-item">
                         <h3>Domain and path routing</h3>
-                        <p>Send <code>app.example.com</code> to one service and <code>app.example.com/api</code> to another. The longest matching prefix wins, WebSocket and server-sent event connections pass through, and HTTP requests to a TLS route are redirected to HTTPS.</p>
+                        <p>Send <code>app.example.com</code> to one service and <code>app.example.com/api</code> to another. The longest matching prefix wins (whole path segments, case ignored), malformed paths such as <code>/x/../admin</code> are refused, WebSocket and server-sent event connections pass through, and HTTP requests to a TLS route are redirected to HTTPS.</p>
                     </div>
                     <div class="cap-item">
                         <h3>Automatic renewal</h3>
@@ -88,7 +88,7 @@
                     </div>
                     <div class="cap-item">
                         <h3>Client certificates (mTLS)</h3>
-                        <p>Require a client certificate on every route or only on some, such as <code>/admin</code>. Issue certificates from the UI as a password-protected .p12 that browsers and phones import, limit a route to specific clients, and revoke them instantly.</p>
+                        <p>Require a client certificate on every route or only on some, such as <code>/admin</code>. Issue certificates from the UI as a password-protected .p12 that browsers and phones import, limit a route to specific clients, and revoke them instantly, open connections included.</p>
                     </div>
                     <div class="cap-item">
                         <h3>Locked-down admin</h3>

@@ -19,6 +19,7 @@ import (
 	"github.com/gcis/proxygate/internal/certmanager"
 	"github.com/gcis/proxygate/internal/config"
 	"github.com/gcis/proxygate/internal/godaddy"
+	"github.com/gcis/proxygate/internal/mtls"
 	"github.com/gcis/proxygate/internal/proxy"
 )
 
@@ -132,6 +133,9 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 		logger.Error("failed to load config", "error", err)
 		return 1
 	}
+	for _, w := range cfgMgr.Warnings() {
+		logger.Warn("config: "+w, "file", *configPath)
+	}
 
 	// Apply CLI-provided network allowlist on top of config file
 	if len(allowedNetworks) > 0 {
@@ -198,8 +202,17 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 		logger,
 	)
 
-	// Init proxy engine
+	// Init proxy engine. The client CA is installed before the listeners
+	// start, so routes requiring client certificates work from the first
+	// request. A broken CA state is logged; those routes then refuse
+	// everything rather than let anyone through.
 	engine := proxy.NewEngine(cfgMgr, logger)
+	mtlsMgr, err := mtls.New(filepath.Join(cfgMgr.Dir(), "mtls"))
+	if err != nil {
+		logger.Error("client CA state could not be loaded; routes requiring client certificates will reject every request",
+			"dir", mtlsMgr.Dir(), "error", err)
+	}
+	engine.SetClientAuth(mtlsMgr)
 	if err := engine.Start(cfg); err != nil {
 		logger.Error("failed to start proxy engine", "error", err)
 		return 1

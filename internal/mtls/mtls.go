@@ -5,7 +5,8 @@
 // State lives in one directory (data/mtls by default):
 //
 //	ca.crt        the CA certificate (safe to share)
-//	ca.key        the CA private key (0600; anyone holding it can mint access)
+//	ca.key        the CA private key (0600; with write access to clients.json
+//	              as well, it can be used to mint accepted certificates)
 //	clients.json  every certificate issued, with its revocation state
 //
 // Client private keys are generated, handed to the caller once and never
@@ -33,6 +34,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
 )
@@ -41,6 +44,11 @@ const (
 	caCertName  = "ca.crt"
 	caKeyName   = "ca.key"
 	clientsName = "clients.json"
+	// nextSuffix marks a new CA staged during creation or rotation; see writeCA.
+	nextSuffix = ".next"
+
+	// MaxNameLength is the longest client name, in characters.
+	MaxNameLength = 64
 
 	caValidity = 10 * 365 * 24 * time.Hour
 
@@ -114,6 +122,27 @@ type Manager struct {
 
 	clients []Client
 	now     func() time.Time
+
+	// listeners run, outside the lock, after a revocation or CA rotation so
+	// the proxy can drop connections that are no longer authorized.
+	listeners []func()
+}
+
+// OnChange registers fn to run after a certificate is revoked or the CA is
+// rotated.
+func (m *Manager) OnChange(fn func()) {
+	m.mu.Lock()
+	m.listeners = append(m.listeners, fn)
+	m.mu.Unlock()
+}
+
+func (m *Manager) notify() {
+	m.mu.RLock()
+	fns := append([]func(){}, m.listeners...)
+	m.mu.RUnlock()
+	for _, fn := range fns {
+		fn()
+	}
 }
 
 // New loads the CA and registry from dir if they exist. A load failure is
@@ -140,6 +169,9 @@ func (m *Manager) LoadError() error {
 }
 
 func (m *Manager) load() error {
+	if err := m.recoverStagedCA(); err != nil {
+		return err
+	}
 	certPEM, err := os.ReadFile(filepath.Join(m.dir, caCertName))
 	if os.IsNotExist(err) {
 		if _, kerr := os.Stat(filepath.Join(m.dir, caKeyName)); kerr == nil {
@@ -167,6 +199,51 @@ func (m *Manager) load() error {
 	}
 	m.setCA(cert, key, certPEM)
 	return m.loadClients()
+}
+
+// recoverStagedCA finishes or discards a CA write interrupted by a crash or
+// I/O error. writeCA stages both files as *.next, then renames the key and
+// then the certificate. So:
+//   - key.next and crt.next both present: nothing was swapped yet; the old
+//     CA is intact and the staged files are discarded.
+//   - only crt.next present: the key was swapped; complete the swap if the
+//     staged certificate matches the key now in place.
+func (m *Manager) recoverStagedCA() error {
+	keyNext := filepath.Join(m.dir, caKeyName+nextSuffix)
+	crtNext := filepath.Join(m.dir, caCertName+nextSuffix)
+	_, kerr := os.Stat(keyNext)
+	_, cerr := os.Stat(crtNext)
+	switch {
+	case kerr == nil:
+		_ = os.Remove(keyNext)
+		_ = os.Remove(crtNext)
+		return nil
+	case cerr == nil:
+		certPEM, err := os.ReadFile(crtNext)
+		if err != nil {
+			return fmt.Errorf("reading staged CA certificate: %w", err)
+		}
+		keyPEM, err := os.ReadFile(filepath.Join(m.dir, caKeyName))
+		if err != nil {
+			return fmt.Errorf("reading CA key: %w", err)
+		}
+		cert, err := parseCertPEM(certPEM)
+		if err != nil {
+			return fmt.Errorf("staged CA certificate: %w", err)
+		}
+		key, err := parseKeyPEM(keyPEM)
+		if err != nil {
+			return fmt.Errorf("CA key: %w", err)
+		}
+		if !publicKeysEqual(cert.PublicKey, key.Public()) {
+			return fmt.Errorf("staged %s does not match %s; restore the CA files from a backup", caCertName+nextSuffix, caKeyName)
+		}
+		if err := renameFile(crtNext, filepath.Join(m.dir, caCertName)); err != nil {
+			return fmt.Errorf("completing interrupted CA rotation: %w", err)
+		}
+		return syncDir(m.dir)
+	}
+	return nil
 }
 
 func (m *Manager) loadClients() error {
@@ -217,13 +294,26 @@ func (m *Manager) ensureCALocked() error {
 }
 
 func (m *Manager) newCALocked() error {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	cert, key, certPEM, keyPEM, err := m.generateCA()
 	if err != nil {
 		return err
 	}
+	if err := m.writeCA(certPEM, keyPEM); err != nil {
+		return err
+	}
+	m.setCA(cert, key, certPEM)
+	return nil
+}
+
+// generateCA creates a new CA in memory only.
+func (m *Manager) generateCA() (*x509.Certificate, *ecdsa.PrivateKey, []byte, []byte, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
 	serial, err := randomSerial()
 	if err != nil {
-		return err
+		return nil, nil, nil, nil, err
 	}
 	now := m.now()
 	tmpl := &x509.Certificate{
@@ -241,42 +331,81 @@ func (m *Manager) newCALocked() error {
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
-		return err
+		return nil, nil, nil, nil, err
 	}
 	cert, err := x509.ParseCertificate(der)
 	if err != nil {
-		return err
+		return nil, nil, nil, nil, err
 	}
 	keyDER, err := x509.MarshalECPrivateKey(key)
 	if err != nil {
-		return err
+		return nil, nil, nil, nil, err
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return cert, key, certPEM, keyPEM, nil
+}
 
-	if err := os.MkdirAll(m.dir, 0700); err != nil {
-		return fmt.Errorf("creating %s: %w", m.dir, err)
-	}
-	// Key first: a crash between the writes leaves a key without a
-	// certificate, which load reports instead of silently replacing.
-	if err := writeAtomic(filepath.Join(m.dir, caKeyName), keyPEM, 0600); err != nil {
+// writeCA replaces ca.key and ca.crt as close to atomically as two files
+// allow: both are staged and synced as *.next first, then renamed key first.
+// If anything fails before the renames the old CA is untouched; an
+// interruption between the two renames is completed by recoverStagedCA on
+// the next start. A failure in between also marks the manager unavailable,
+// so it stops trusting anything until restarted.
+func (m *Manager) writeCA(certPEM, keyPEM []byte) error {
+	if err := ensureDir(m.dir); err != nil {
 		return err
 	}
-	if err := writeAtomic(filepath.Join(m.dir, caCertName), certPEM, 0644); err != nil {
+	keyPath, crtPath := filepath.Join(m.dir, caKeyName), filepath.Join(m.dir, caCertName)
+	if err := writeAtomic(keyPath+nextSuffix, keyPEM, 0600); err != nil {
 		return err
 	}
-	m.setCA(cert, key, certPEM)
-	return nil
+	if err := writeAtomic(crtPath+nextSuffix, certPEM, 0644); err != nil {
+		_ = os.Remove(keyPath + nextSuffix)
+		return err
+	}
+	if err := renameFile(keyPath+nextSuffix, keyPath); err != nil {
+		_ = os.Remove(keyPath + nextSuffix)
+		_ = os.Remove(crtPath + nextSuffix)
+		return fmt.Errorf("installing CA key: %w", err)
+	}
+	if err := renameFile(crtPath+nextSuffix, crtPath); err != nil {
+		// The new key is in place but the old certificate is not replaced.
+		// Trust nothing now; recoverStagedCA completes this on restart.
+		m.loadErr = fmt.Errorf("CA rotation interrupted (restart ProxyGate to complete it): %w", err)
+		m.caCert, m.caKey, m.caPEM, m.pool = nil, nil, nil, nil
+		return m.loadErr
+	}
+	return syncDir(m.dir)
 }
 
 // RotateCA replaces the CA with a new one. Every certificate issued by the
 // old CA is marked revoked: clients need new certificates.
+//
+// The new CA is written before the registry is touched. If the CA cannot be
+// written nothing changes. If the registry update fails afterwards, the old
+// certificates are refused anyway because they no longer chain to the CA.
 func (m *Manager) RotateCA() error {
+	err := m.rotateCA()
+	m.notify()
+	return err
+}
+
+func (m *Manager) rotateCA() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.loadErr != nil {
 		return ErrUnavailable
 	}
+	cert, key, certPEM, keyPEM, err := m.generateCA()
+	if err != nil {
+		return err
+	}
+	if err := m.writeCA(certPEM, keyPEM); err != nil {
+		return err
+	}
+	m.setCA(cert, key, certPEM)
+
 	now := m.now().UTC()
 	prev := append([]Client(nil), m.clients...)
 	for i := range m.clients {
@@ -287,9 +416,9 @@ func (m *Manager) RotateCA() error {
 	}
 	if err := m.saveClientsLocked(); err != nil {
 		m.clients = prev
-		return err
+		return fmt.Errorf("CA rotated, but recording the revocations failed (old certificates are refused regardless): %w", err)
 	}
-	return m.newCALocked()
+	return nil
 }
 
 // CAInfo describes the CA, or returns nil when there is none.
@@ -348,11 +477,8 @@ func (m *Manager) Client(id string) (Client, bool) {
 // created first if needed.
 func (m *Manager) Issue(name string, validity time.Duration) (*Issued, error) {
 	name = strings.TrimSpace(name)
-	if name == "" {
-		return nil, invalidf("name is required")
-	}
-	if len(name) > 64 {
-		return nil, invalidf("name is too long (max 64 characters)")
+	if err := validateName(name); err != nil {
+		return nil, err
 	}
 	if validity <= 0 {
 		validity = DefaultClientValidity
@@ -450,17 +576,25 @@ func (m *Manager) PKCS12(iss *Issued, password string, legacy bool) ([]byte, err
 
 // Revoke marks a client certificate revoked. Revoking twice is not an error.
 func (m *Manager) Revoke(id string) (Client, error) {
+	c, changed, err := m.revoke(id)
+	if changed {
+		m.notify()
+	}
+	return c, err
+}
+
+func (m *Manager) revoke(id string) (Client, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.loadErr != nil {
-		return Client{}, ErrUnavailable
+		return Client{}, false, ErrUnavailable
 	}
 	for i := range m.clients {
 		if m.clients[i].ID != id {
 			continue
 		}
 		if m.clients[i].Revoked {
-			return m.clients[i], nil
+			return m.clients[i], false, nil
 		}
 		now := m.now().UTC()
 		prev := m.clients[i]
@@ -468,11 +602,11 @@ func (m *Manager) Revoke(id string) (Client, error) {
 		m.clients[i].RevokedAt = &now
 		if err := m.saveClientsLocked(); err != nil {
 			m.clients[i] = prev
-			return Client{}, err
+			return Client{}, false, err
 		}
-		return m.clients[i], nil
+		return m.clients[i], true, nil
 	}
-	return Client{}, ErrNotFound
+	return Client{}, false, ErrNotFound
 }
 
 // Authorize decides whether cert, presented by a client and already chain
@@ -509,8 +643,8 @@ func (m *Manager) Authorize(cert *x509.Certificate) (Client, error) {
 }
 
 func (m *Manager) saveClientsLocked() error {
-	if err := os.MkdirAll(m.dir, 0700); err != nil {
-		return fmt.Errorf("creating %s: %w", m.dir, err)
+	if err := ensureDir(m.dir); err != nil {
+		return err
 	}
 	clients := m.clients
 	if clients == nil {
@@ -526,12 +660,38 @@ func (m *Manager) saveClientsLocked() error {
 // Fingerprint is the colon-separated SHA-256 of the certificate's DER bytes.
 func Fingerprint(cert *x509.Certificate) string {
 	sum := sha256.Sum256(cert.Raw)
-	h := strings.ToUpper(hex.EncodeToString(sum[:]))
+	return ColonHex(sum[:])
+}
+
+// ColonHex formats b as upper-case hex pairs joined by colons (AB:CD:...).
+func ColonHex(b []byte) string {
+	h := strings.ToUpper(hex.EncodeToString(b))
 	parts := make([]string, 0, len(h)/2)
 	for i := 0; i < len(h); i += 2 {
 		parts = append(parts, h[i:i+2])
 	}
 	return strings.Join(parts, ":")
+}
+
+// validateName accepts 1-64 printable characters. Control characters would
+// make the certificate unusable: the name is sent to backends in an HTTP
+// header, and Go refuses header values containing them.
+func validateName(name string) error {
+	if name == "" {
+		return invalidf("name is required")
+	}
+	if !utf8.ValidString(name) {
+		return invalidf("name must be valid UTF-8")
+	}
+	if utf8.RuneCountInString(name) > MaxNameLength {
+		return invalidf("name is too long (max %d characters)", MaxNameLength)
+	}
+	for _, r := range name {
+		if !unicode.IsPrint(r) {
+			return invalidf("name may only contain printable characters")
+		}
+	}
+	return nil
 }
 
 func serialHex(n *big.Int) string { return strings.ToUpper(n.Text(16)) }
@@ -583,14 +743,64 @@ func publicKeysEqual(a, b crypto.PublicKey) bool {
 	return ok && ea.Equal(b)
 }
 
+// renameFile is os.Rename; tests replace it to simulate I/O failures.
+var renameFile = os.Rename
+
+// ensureDir creates dir if needed and makes sure only the owner can use it,
+// tightening an existing directory too.
+func ensureDir(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("creating %s: %w", dir, err)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		return fmt.Errorf("securing %s: %w", dir, err)
+	}
+	return nil
+}
+
+// writeAtomic writes data to path through a new, uniquely named temporary
+// file in the same directory: it never follows or reuses an existing file or
+// symlink, sets perm explicitly (independent of umask), and syncs the data
+// before renaming it into place.
 func writeAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
+	tmp := f.Name()
+	fail := func(err error) error {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("writing %s: %w", path, err)
+	}
+	if err := f.Chmod(perm); err != nil {
+		return fail(err)
+	}
+	if _, err := f.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("writing %s: %w", path, err)
+	}
+	if err := renameFile(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("renaming %s: %w", path, err)
 	}
+	return syncDir(filepath.Dir(path))
+}
+
+// syncDir makes completed renames in dir durable. Not every platform can
+// sync a directory (Windows cannot); that is not treated as an error.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = d.Close() }()
+	_ = d.Sync()
 	return nil
 }

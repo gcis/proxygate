@@ -5,11 +5,39 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gcis/proxygate/internal/acme"
+	"github.com/gcis/proxygate/internal/api"
+	"github.com/gcis/proxygate/internal/config"
+	"github.com/gcis/proxygate/internal/godaddy"
+	"github.com/gcis/proxygate/internal/proxy"
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
 )
+
+// mtlsServer builds a server like serverSetup, but lets the test prepare the
+// data directory and config first (security settings are read at startup).
+func mtlsServer(t *testing.T, prep func(dir string, cfg *config.Manager)) (http.Handler, *config.Manager, string) {
+	t.Helper()
+	dir := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prep != nil {
+		prep(dir, cfgMgr)
+	}
+	acmeClient, err := acme.NewClient("test@example.com", filepath.Join(dir, "certs"), "https://acme-staging-v02.api.letsencrypt.org/directory", hSilentLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := proxy.NewEngine(cfgMgr, hSilentLogger())
+	srv := api.NewServer(cfgMgr, engine, acmeClient, godaddy.NewClient("", "", "https://api.godaddy.com", hSilentLogger()), nil, hSilentLogger())
+	return withAPIToken(t, dir, srv), cfgMgr, dir
+}
 
 func mtlsJSON(t *testing.T, body []byte) map[string]interface{} {
 	t.Helper()
@@ -113,13 +141,13 @@ func TestMTLS_IssueValidation(t *testing.T) {
 			t.Errorf("%s → %d %s", body, w.Code, w.Body)
 		}
 	}
-	w := doReq(srv, http.MethodPost, "/api/mtls/clients", strings.NewReader(`{"name":"x","password":"chosen-one","legacy":true}`))
+	w := doReq(srv, http.MethodPost, "/api/mtls/clients", strings.NewReader(`{"name":"x","password":"chosen-password-1","legacy":true}`))
 	if w.Code != http.StatusCreated {
 		t.Fatalf("custom password: %d %s", w.Code, w.Body)
 	}
 	m := mtlsJSON(t, w.Body.Bytes())
 	p12, _ := base64.StdEncoding.DecodeString(m["p12"].(string))
-	if _, _, _, err := pkcs12.DecodeChain(p12, "chosen-one"); err != nil || m["password"] != "chosen-one" {
+	if _, _, _, err := pkcs12.DecodeChain(p12, "chosen-password-1"); err != nil || m["password"] != "chosen-password-1" {
 		t.Errorf("custom password not used: %v", err)
 	}
 }
@@ -215,5 +243,136 @@ func TestMTLS_RequiresAuth(t *testing.T) {
 		if w.Code != http.StatusUnauthorized {
 			t.Errorf("%s anonymous: %d", p, w.Code)
 		}
+	}
+}
+
+func TestMTLS_CreateCAEndpoint(t *testing.T) {
+	srv, _ := serverSetup(t, nil)
+	w := doReq(srv, http.MethodPost, "/api/mtls/ca", nil)
+	if w.Code != http.StatusOK || mtlsJSON(t, w.Body.Bytes())["ca"] == nil {
+		t.Fatalf("create CA: %d %s", w.Code, w.Body)
+	}
+	fp := mtlsJSON(t, w.Body.Bytes())["ca"].(map[string]interface{})["fingerprint"]
+	// Idempotent: a second call keeps the same CA.
+	w = doReq(srv, http.MethodPost, "/api/mtls/ca", nil)
+	if mtlsJSON(t, w.Body.Bytes())["ca"].(map[string]interface{})["fingerprint"] != fp {
+		t.Error("creating the CA twice replaced it")
+	}
+}
+
+func TestMTLS_BrokenStateReturns503(t *testing.T) {
+	srv, _, _ := mtlsServer(t, func(dir string, _ *config.Manager) {
+		os.MkdirAll(filepath.Join(dir, "mtls"), 0700)                               //nolint:errcheck
+		os.WriteFile(filepath.Join(dir, "mtls", "ca.crt"), []byte("garbage"), 0644) //nolint:errcheck
+		os.WriteFile(filepath.Join(dir, "mtls", "ca.key"), []byte("garbage"), 0600) //nolint:errcheck
+	})
+	st := mtlsJSON(t, doReq(srv, http.MethodGet, "/api/mtls", nil).Body.Bytes())
+	if st["error"] == nil {
+		t.Error("status must report the broken state")
+	}
+	for _, c := range []struct{ method, path, body string }{
+		{http.MethodPost, "/api/mtls/clients", `{"name":"a"}`},
+		{http.MethodPost, "/api/mtls/ca", ""},
+		{http.MethodPost, "/api/mtls/ca/rotate", ""},
+		{http.MethodPut, "/api/mtls/config", `{"mode":"require"}`},
+	} {
+		var body *strings.Reader
+		if c.body != "" {
+			body = strings.NewReader(c.body)
+		}
+		var w *httptest.ResponseRecorder
+		if body != nil {
+			w = doReq(srv, c.method, c.path, body)
+		} else {
+			w = doReq(srv, c.method, c.path, nil)
+		}
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s %s: %d %s, want 503", c.method, c.path, w.Code, w.Body)
+		}
+	}
+}
+
+func TestMTLS_IssueRespectsRequireSecureLogin(t *testing.T) {
+	srv, _, _ := mtlsServer(t, func(_ string, cfg *config.Manager) {
+		cfg.Update(func(c *config.Config) { c.Security.RequireSecureLogin = true }) //nolint:errcheck
+	})
+	// httptest requests come from 192.0.2.1 over plain HTTP.
+	w := doReq(srv, http.MethodPost, "/api/mtls/clients", strings.NewReader(`{"name":"a"}`))
+	if w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), "PRIVATE KEY") {
+		t.Fatalf("issuance over plain HTTP from the network: %d %s", w.Code, w.Body)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/mtls/clients", strings.NewReader(`{"name":"a"}`))
+	req.RemoteAddr = "127.0.0.1:5000"
+	w = httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Errorf("issuance from localhost: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestMTLS_ShortChosenPasswordRejected(t *testing.T) {
+	srv, _ := serverSetup(t, nil)
+	w := doReq(srv, http.MethodPost, "/api/mtls/clients", strings.NewReader(`{"name":"a","password":"short","legacy":true}`))
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("short password: %d", w.Code)
+	}
+}
+
+func TestMTLS_RouteFieldsSurvivePartialUpdate(t *testing.T) {
+	srv, cfgMgr := serverSetup(t, nil)
+	issued := mtlsJSON(t, doReq(srv, http.MethodPost, "/api/mtls/clients", strings.NewReader(`{"name":"a"}`)).Body.Bytes())
+	id := issued["client"].(map[string]interface{})["id"].(string)
+	w := doReq(srv, http.MethodPost, "/api/routes", strings.NewReader(
+		`{"id":"r1","domain":"app.example.com","target_host":"127.0.0.1","target_port":3000,"mtls":"require","mtls_allowed_clients":["`+id+`"]}`))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	// A PUT that omits the mTLS fields must keep them.
+	if w := doReq(srv, http.MethodPut, "/api/routes/r1", strings.NewReader(`{"target_port":3001}`)); w.Code != http.StatusOK {
+		t.Fatalf("update: %d %s", w.Code, w.Body)
+	}
+	r := cfgMgr.GetRoute("r1")
+	if r.MTLS != "require" || len(r.MTLSAllowedClients) != 1 || r.TargetPort != 3001 {
+		t.Errorf("partial update lost mTLS fields: %+v", r)
+	}
+	// "" means inherit, like "inherit".
+	doReq(srv, http.MethodPut, "/api/routes/r1", strings.NewReader(`{"mtls":""}`))
+	if r := cfgMgr.GetRoute("r1"); r.MTLS != "" {
+		t.Errorf(`"mtls":"" = %q, want inherit`, r.MTLS)
+	}
+}
+
+func TestMTLS_InvalidRouteDoesNotCreateCA(t *testing.T) {
+	srv, _ := serverSetup(t, nil)
+	w := doReq(srv, http.MethodPost, "/api/routes", strings.NewReader(
+		`{"domain":"not a domain","target_host":"127.0.0.1","target_port":3000,"mtls":"require"}`))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid route: %d", w.Code)
+	}
+	if st := mtlsJSON(t, doReq(srv, http.MethodGet, "/api/mtls", nil).Body.Bytes()); st["ca"] != nil {
+		t.Error("a rejected request must not create the CA")
+	}
+	w = doReq(srv, http.MethodPost, "/api/routes", strings.NewReader(
+		`{"domain":"app.example.com","target_host":"127.0.0.1","target_port":3000,"mtls_allowed_clients":["bad id!"]}`))
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "invalid") {
+		t.Errorf("malformed client id should be reported as invalid: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestMTLS_StaleAllowListsReported(t *testing.T) {
+	srv, _ := serverSetup(t, nil)
+	issued := mtlsJSON(t, doReq(srv, http.MethodPost, "/api/mtls/clients", strings.NewReader(`{"name":"a"}`)).Body.Bytes())
+	id := issued["client"].(map[string]interface{})["id"].(string)
+	doReq(srv, http.MethodPost, "/api/routes", strings.NewReader(
+		`{"id":"r1","domain":"app.example.com","target_host":"127.0.0.1","target_port":3000,"mtls":"require","mtls_allowed_clients":["`+id+`"]}`))
+	st := mtlsJSON(t, doReq(srv, http.MethodGet, "/api/mtls", nil).Body.Bytes())
+	if n := len(st["stale_allow_lists"].([]interface{})); n != 0 {
+		t.Fatalf("fresh allow-list reported stale: %v", st["stale_allow_lists"])
+	}
+	doReq(srv, http.MethodPost, "/api/mtls/ca/rotate", nil)
+	st = mtlsJSON(t, doReq(srv, http.MethodGet, "/api/mtls", nil).Body.Bytes())
+	stale := st["stale_allow_lists"].([]interface{})
+	if len(stale) != 1 || stale[0].(map[string]interface{})["locked"] != true {
+		t.Errorf("after rotation the route must be reported as locked: %v", stale)
 	}
 }

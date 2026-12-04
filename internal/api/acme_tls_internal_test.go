@@ -22,6 +22,7 @@ import (
 	"github.com/gcis/proxygate/internal/certmanager"
 	"github.com/gcis/proxygate/internal/config"
 	"github.com/gcis/proxygate/internal/godaddy"
+	"github.com/gcis/proxygate/internal/mtls"
 	"github.com/gcis/proxygate/internal/proxy"
 	"github.com/gorilla/websocket"
 )
@@ -278,8 +279,8 @@ func TestInternalHelpers(t *testing.T) {
 			t.Errorf("humanDuration(%v) = %q, want %q", d, got, want)
 		}
 	}
-	if got := colonHex([]byte{0xab, 0x01}); got != "AB:01" {
-		t.Errorf("colonHex: %q", got)
+	if got := mtls.ColonHex([]byte{0xab, 0x01}); got != "AB:01" {
+		t.Errorf("ColonHex: %q", got)
 	}
 	if badRequest("x %d", 1).Error() != "x 1" {
 		t.Error("badRequestError.Error")

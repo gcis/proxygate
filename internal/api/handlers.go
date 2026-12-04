@@ -255,6 +255,8 @@ func writeUpdateError(w http.ResponseWriter, err error) {
 		jsonError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, config.ErrRouteConflict):
 		jsonError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, mtls.ErrUnavailable):
+		jsonError(w, http.StatusServiceUnavailable, err.Error())
 	default:
 		jsonError(w, http.StatusInternalServerError, err.Error())
 	}
@@ -533,27 +535,37 @@ func (in routeInput) apply(r *config.ProxyRoute) error {
 	return nil
 }
 
-// checkRouteMTLS validates the mTLS fields of a route update against the
-// client registry, and creates the client CA when a route starts requiring
-// certificates so the route is never left with nothing to trust.
-func (s *Server) checkRouteMTLS(in routeInput) error {
-	if in.MTLSAllowedClients != nil {
-		for _, raw := range *in.MTLSAllowedClients {
-			id := strings.TrimSpace(raw)
-			if id == "" {
-				continue
-			}
-			if _, ok := s.mtls.Client(id); !ok {
-				return badRequest("unknown client certificate %q", id)
-			}
-		}
-	}
-	if in.MTLS != nil && strings.EqualFold(strings.TrimSpace(*in.MTLS), config.MTLSRequire) {
-		if err := s.mtls.EnsureCA(); err != nil {
+// applyRoute returns the update function for a route: field validation
+// first (in.apply), then a check that every allow-listed client exists. It
+// runs inside the config manager's update, so nothing is saved on error.
+func (s *Server) applyRoute(in routeInput) func(*config.ProxyRoute) error {
+	return func(r *config.ProxyRoute) error {
+		if err := in.apply(r); err != nil {
 			return err
 		}
+		if in.MTLSAllowedClients != nil {
+			for _, id := range r.MTLSAllowedClients {
+				if _, ok := s.mtls.Client(id); !ok {
+					return badRequest("unknown client certificate %q", id)
+				}
+			}
+		}
+		return nil
 	}
-	return nil
+}
+
+// ensureCAForRoute creates the client CA once a saved route requires client
+// certificates, so it is never left with nothing to trust. Failure (only
+// possible when the CA state is broken) is logged: the route then refuses
+// every request, which is the safe outcome, and the Client Certs page shows
+// the error.
+func (s *Server) ensureCAForRoute(r config.ProxyRoute) {
+	if !r.MTLSRequired(s.configMgr.Get().MTLS) {
+		return
+	}
+	if err := s.mtls.EnsureCA(); err != nil {
+		s.logger.Error("route requires client certificates but the client CA could not be created", "route", r.ID, "error", err)
+	}
 }
 
 func (s *Server) handleListRoutes(w http.ResponseWriter, r *http.Request) {
@@ -583,11 +595,7 @@ func (s *Server) handleCreateRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		route.ID = *in.ID
 	}
-	if err := s.checkRouteMTLS(in); err != nil {
-		writeUpdateError(w, err)
-		return
-	}
-	if err := in.apply(&route); err != nil {
+	if err := s.applyRoute(in)(&route); err != nil {
 		writeUpdateError(w, err)
 		return
 	}
@@ -597,6 +605,7 @@ func (s *Server) handleCreateRoute(w http.ResponseWriter, r *http.Request) {
 		writeUpdateError(w, err)
 		return
 	}
+	s.ensureCAForRoute(created)
 
 	s.wsHub.Broadcast(WSMessage{Type: "route_added", Payload: created})
 	jsonResponse(w, http.StatusCreated, created)
@@ -621,15 +630,12 @@ func (s *Server) handleUpdateRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.checkRouteMTLS(in); err != nil {
-		writeUpdateError(w, err)
-		return
-	}
-	updated, err := s.configMgr.ModifyRoute(id, in.apply)
+	updated, err := s.configMgr.ModifyRoute(id, s.applyRoute(in))
 	if err != nil {
 		writeUpdateError(w, err)
 		return
 	}
+	s.ensureCAForRoute(updated)
 
 	s.wsHub.Broadcast(WSMessage{Type: "route_updated", Payload: updated})
 	jsonResponse(w, http.StatusOK, map[string]interface{}{"status": "updated", "route": updated})

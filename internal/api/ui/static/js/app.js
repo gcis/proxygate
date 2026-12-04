@@ -200,11 +200,13 @@ function handleWSMessage(msg) {
             loadConfig();
             loadRoutes();
             loadSecurityStatus();
+            loadMTLS();
             break;
         case 'route_added':
         case 'route_updated':
         case 'route_deleted':
             loadRoutes();
+            loadMTLS();
             break;
         case 'cert_obtained':
             showToast(`Certificate issued for ${msg.payload?.domain || 'domain'}`, 'success');
@@ -894,10 +896,14 @@ async function saveRoute(event) {
         enabled: document.getElementById('routeEnabled').checked,
         tls_enabled: document.getElementById('routeTLS').checked,
         mtls: document.getElementById('routeMTLS').value || 'inherit',
-        mtls_allowed_clients: Array.from(
-            document.querySelectorAll('#routeMTLSClients input[type="checkbox"]:checked'),
-        ).map((b) => b.value),
     };
+    // Send the allow-list only while it is shown. When hidden (mTLS off for
+    // the route) the stored list is left alone rather than wiped.
+    if (!document.getElementById('routeMTLSClientsGroup').classList.contains('hidden')) {
+        route.mtls_allowed_clients = Array.from(
+            document.querySelectorAll('#routeMTLSClients input[type="checkbox"]:checked'),
+        ).map((b) => b.value);
+    }
 
     setRouteFormError('');
     await withBusy(document.getElementById('saveRouteBtn'), async () => {
@@ -983,21 +989,39 @@ function updateRouteMTLSHint() {
 function configureRouteMTLSControl(route) {
     const select = document.getElementById('routeMTLS');
     select.value = route && (route.mtls === 'require' || route.mtls === 'off') ? route.mtls : '';
-    const allowed = new Set((route && route.mtls_allowed_clients) || []);
+    const allowedIds = (route && route.mtls_allowed_clients) || [];
+    const allowed = new Set(allowedIds);
     const list = document.getElementById('routeMTLSClients');
     list.textContent = '';
-    // Active certificates, plus any no longer active that this route still lists.
-    const shown = mtlsState.clients.filter((c) => c.state === 'active' || allowed.has(c.id));
-    if (shown.length === 0) {
+    const known = new Map((mtlsState.clients || []).map((c) => [c.id, c]));
+    // Active certificates, plus every ID this route already lists, even ones
+    // not in the loaded list (not loaded yet, unknown, or CA state broken),
+    // so saving never silently drops an allow-list entry.
+    const entries = (mtlsState.clients || []).filter((c) => c.state === 'active' || allowed.has(c.id));
+    for (const id of allowedIds) {
+        if (!known.has(id)) entries.push({ id, name: id, state: 'unknown' });
+    }
+    if (entries.length === 0) {
         list.appendChild(el('p', { className: 'field-hint' }, 'No client certificates yet. Issue one on the Client Certs page.'));
     }
-    for (const c of shown) {
+    let stale = 0;
+    for (const c of entries) {
         const label = el('label', { className: 'checkbox-label' });
         const box = el('input', { type: 'checkbox', value: c.id });
         box.checked = allowed.has(c.id);
         label.appendChild(box);
         label.appendChild(el('span', {}, c.state === 'active' ? c.name : `${c.name} (${c.state})`));
         list.appendChild(label);
+        if (c.state !== 'active' && allowed.has(c.id)) stale++;
+    }
+    if (stale) {
+        list.appendChild(
+            el(
+                'p',
+                { className: 'field-hint state-err' },
+                `${stale} ticked certificate${stale === 1 ? ' is' : 's are'} no longer usable (revoked, expired or unknown). Untick ${stale === 1 ? 'it' : 'them'} and tick the replacement.`,
+            ),
+        );
     }
     updateRouteMTLSHint();
 }
@@ -1029,11 +1053,26 @@ function renderMTLS() {
 
     const warn = document.getElementById('mtlsHttpOnlyWarning');
     const httpOnly = mtlsState.http_only_routes || [];
+    const stale = mtlsState.stale_allow_lists || [];
+    const lines = [];
+    if (httpOnly.length) {
+        lines.push(
+            `These routes require a client certificate but are HTTP only, so every request to them is refused until TLS is on: ${httpOnly.join(', ')}.`,
+        );
+    }
+    const locked = stale.filter((x) => x.locked).map((x) => x.route);
+    const partial = stale.filter((x) => !x.locked).map((x) => x.route);
+    if (locked.length) {
+        lines.push(
+            `These routes only allow certificates that are revoked, expired or unknown, so nobody can reach them; edit each route and tick the current certificates: ${locked.join(', ')}.`,
+        );
+    }
+    if (partial.length) {
+        lines.push(`These routes list some certificates that no longer work: ${partial.join(', ')}.`);
+    }
     if (warn) {
-        warn.textContent = httpOnly.length
-            ? `These routes require a client certificate but are HTTP only, so every request to them is refused until TLS is on: ${httpOnly.join(', ')}`
-            : '';
-        warn.classList.toggle('hidden', httpOnly.length === 0);
+        warn.textContent = lines.join(' ');
+        warn.classList.toggle('hidden', lines.length === 0);
     }
 
     // CA panel
@@ -1155,7 +1194,7 @@ async function createCA() {
 async function rotateCA() {
     const ok = await askConfirm(
         'Rotate Client CA',
-        'A new CA replaces the current one and every client certificate issued so far stops working immediately. You will need to issue and install new certificates. Continue?',
+        'A new CA replaces the current one and every client certificate issued so far stops working immediately, including open connections. You will need to issue and install new certificates, and re-tick the new ones on any route that limits which certificates it allows. Continue?',
         'Rotate CA',
     );
     if (!ok) return;
@@ -1226,8 +1265,9 @@ function downloadIssued(kind) {
 
 function dismissIssued() {
     issuedBundle = null;
-    document.getElementById('issuedClientPassword').textContent = '';
-    document.getElementById('issuedClientBox').classList.add('hidden');
+    const pw = document.getElementById('issuedClientPassword');
+    if (pw) pw.textContent = '';
+    document.getElementById('issuedClientBox')?.classList.add('hidden');
 }
 
 async function revokeClient(id) {
@@ -1235,7 +1275,7 @@ async function revokeClient(id) {
     const label = c ? c.name : id;
     const ok = await askConfirm(
         'Revoke Client Certificate',
-        `Revoke "${label}"? Requests using it are refused immediately. This cannot be undone.`,
+        `Revoke "${label}"? Requests and open connections using it are cut immediately. Routes that list it in their allow-list will need a replacement ticked. This cannot be undone.`,
         'Revoke',
     );
     if (!ok) return;
@@ -1806,6 +1846,9 @@ function navigateTo(page) {
         history.replaceState(null, '', `#${page}`);
     }
 
+    // The one-time private key download does not outlive the page.
+    if (page !== 'mtls') dismissIssued();
+
     if (page === 'certificates') {
         loadChallenges();
         loadCertsStatus();
@@ -2085,6 +2128,8 @@ function setFormError(id, message) {
 
 function showAuthScreen(mode, status = {}) {
     authenticated = false;
+    // Never leave an issued private key behind for the next person to sign in.
+    dismissIssued();
     if (ws) {
         try { ws.close(); } catch { /* already closed */ }
     }

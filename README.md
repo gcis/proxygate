@@ -17,8 +17,8 @@ Full docs: <https://gcis.github.io/proxygate/>
 - **Certificates handled for you** — Let's Encrypt via the DNS-01 challenge: the TXT record is published through the GoDaddy API, so Let's Encrypt never has to connect to the machine
 - **Routes, certificates and DNS in one UI** — add a route, request a certificate (the challenge TXT record is published for you), and create A/CNAME records without leaving the page
 - **Automatic renewal** — a daily check renews certificates with 30 days or fewer left and hot-reloads them without a restart (renewal needs GoDaddy credentials)
-- **Domain and path routing** — longest path prefix wins; WebSocket and server-sent events pass through; route changes apply live
-- **Client certificates (mTLS)** — require a client certificate globally or per route (even per path prefix), issue certificates from the UI as a password-protected `.p12` for browsers and phones, restrict a route to specific clients, revoke instantly; the backend receives the client identity in `X-Client-Cert-*` headers
+- **Domain and path routing** — longest path prefix wins, matched on whole path segments and ignoring case (`/api` covers `/api/x` and `/API`, not `/apiv2`); malformed paths (`..`, `//`, encoded slashes or dots) are refused with 400; WebSocket and server-sent events pass through; route changes apply live
+- **Client certificates (mTLS)** — require a client certificate globally or per route (even per path prefix), issue certificates from the UI as a password-protected `.p12` for browsers and phones, restrict a route to specific clients, revoke instantly (open WebSocket and streaming connections are cut too); the backend receives the client identity in `X-Client-Cert-*` headers
 - **Small footprint** — one ~3.5 MB download, no Docker or database, one JSON config; about 14 MB of RAM with six routes on a small ARM edge device, with a small CPU footprint; starts in about 10 ms; binds ports 80/443 without root
 - **Locked-down admin** — password with a one-time setup code and `proxygate passwd` recovery, API tokens for scripts, localhost-only by default, network allowlist, GoDaddy credentials encrypted at rest by default
 - **Optional hardening** — HTTPS for the admin UI, refusing logins over plain HTTP, session lifetimes and strong password rules ([security guide](https://gcis.github.io/proxygate/security.html))
@@ -130,7 +130,9 @@ With GoDaddy configured, the entire certificate flow is automated:
 2. Download the `.p12` and note the password shown; ProxyGate does not keep the private key
 3. Import the `.p12` on the device (open it on macOS/iOS/Windows; Firefox and Android import it from their certificate settings)
 4. Require certificates for every route with **Default for routes → Require**, or for one route in **Proxy Routes → Edit → Client certificate (mTLS) → Required**, optionally ticking which certificates are allowed
-5. Revoke a certificate from the same page; it stops working on the next request
+5. Revoke a certificate from the same page; it stops working at once, including connections that are already open
+
+Allow-lists name individual certificates. After you revoke and reissue a certificate, or rotate the CA, tick the new certificate on each route that limits its clients; the Client Certs page lists routes whose allow-list no longer matches a usable certificate.
 
 Routes must be served over HTTPS for client certificates to work; a route that requires one without TLS refuses every request. See the [security guide](https://gcis.github.io/proxygate/security.html#mtls).
 
@@ -173,7 +175,9 @@ Routes must be served over HTTPS for client certificates to work; a route that r
       "domain": "app.example.com",
       "target_host": "127.0.0.1",
       "target_port": 3000,
-      "tls_enabled": false,
+      "tls_enabled": true,
+      "cert_file": "./certs/app.example.com.crt",
+      "key_file": "./certs/app.example.com.key",
       "mtls": "require",
       "mtls_allowed_clients": ["client_3652acbc42f47867"],
       "enabled": true
@@ -195,6 +199,8 @@ Routes must be served over HTTPS for client certificates to work; a route that r
   }
 }
 ```
+
+`mtls.mode` is `"off"` or `"require"`. On a route, leave `mtls` out (or set `"inherit"`) to use that default, or set `"off"` or `"require"`. An unrecognised value is treated as `"require"` and logged at startup, so a typo never leaves a route public.
 
 ## Configuration Encryption
 

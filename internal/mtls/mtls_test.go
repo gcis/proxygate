@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,7 +58,7 @@ func TestIssue_CreatesCAAndAuthorizes(t *testing.T) {
 	if len(iss.Cert.ExtKeyUsage) != 1 || iss.Cert.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth {
 		t.Error("client certificates must be limited to client auth")
 	}
-	if d := iss.Cert.NotAfter.Sub(time.Now()); d < 29*24*time.Hour || d > 31*24*time.Hour {
+	if d := time.Until(iss.Cert.NotAfter); d < 29*24*time.Hour || d > 31*24*time.Hour {
 		t.Errorf("validity %v", d)
 	}
 	// The TLS stack would verify the chain with this pool.
@@ -92,7 +93,7 @@ func TestIssue_Validation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := iss.Cert.NotAfter.Sub(time.Now()); d < DefaultClientValidity-time.Hour {
+	if d := time.Until(iss.Cert.NotAfter); d < DefaultClientValidity-time.Hour {
 		t.Errorf("default validity %v", d)
 	}
 }
@@ -288,5 +289,222 @@ func TestSerials_Unique(t *testing.T) {
 			t.Fatal("duplicate serial")
 		}
 		seen[n.String()] = true
+	}
+}
+
+// failRenameTo makes renames onto paths ending in suffix fail.
+func failRenameTo(t *testing.T, suffix string) {
+	t.Helper()
+	orig := renameFile
+	renameFile = func(from, to string) error {
+		if strings.HasSuffix(to, suffix) {
+			return errors.New("injected rename failure")
+		}
+		return orig(from, to)
+	}
+	t.Cleanup(func() { renameFile = orig })
+}
+
+func TestRotateCA_KeyWriteFailureChangesNothing(t *testing.T) {
+	m, dir := newManager(t)
+	iss, _ := m.Issue("a", 0)
+	before := m.CAInfo().Fingerprint
+
+	failRenameTo(t, string(filepath.Separator)+caKeyName)
+	if err := m.RotateCA(); err == nil {
+		t.Fatal("rotation must report the failure")
+	}
+	if m.CAInfo().Fingerprint != before {
+		t.Error("CA changed despite the failure")
+	}
+	if _, err := m.Authorize(iss.Cert); err != nil {
+		t.Errorf("client revoked by a rotation that did not happen: %v", err)
+	}
+	m2, err := New(dir)
+	if err != nil || m2.CAInfo().Fingerprint != before {
+		t.Fatalf("on-disk CA damaged: %v", err)
+	}
+	if _, err := m2.Authorize(iss.Cert); err != nil {
+		t.Errorf("client after reload: %v", err)
+	}
+	for _, name := range []string{caKeyName + nextSuffix, caCertName + nextSuffix} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			t.Errorf("staged %s left behind", name)
+		}
+	}
+}
+
+func TestRotateCA_InterruptedBetweenRenamesIsRecovered(t *testing.T) {
+	m, dir := newManager(t)
+	old, _ := m.Issue("a", 0)
+	failRenameTo(t, string(filepath.Separator)+caCertName)
+	if err := m.RotateCA(); err == nil {
+		t.Fatal("rotation must report the failure")
+	}
+	// Running process now trusts nothing rather than a mismatched pair.
+	if m.Pool() != nil {
+		t.Error("manager must stop trusting after an interrupted rotation")
+	}
+	if _, err := m.Authorize(old.Cert); err == nil {
+		t.Error("old certificate accepted after an interrupted rotation")
+	}
+	renameFile = os.Rename
+
+	// Restart: the staged certificate matching the new key is completed.
+	m2, err := New(dir)
+	if err != nil {
+		t.Fatalf("restart did not recover: %v", err)
+	}
+	if _, err := m2.Authorize(old.Cert); err == nil {
+		t.Error("certificate from the old CA accepted after recovery")
+	}
+	fresh, err := m2.Issue("b", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m2.Authorize(fresh.Cert); err != nil {
+		t.Errorf("new CA unusable after recovery: %v", err)
+	}
+}
+
+func TestRecover_DiscardsStagedFilesWhenNothingWasSwapped(t *testing.T) {
+	m, dir := newManager(t)
+	iss, _ := m.Issue("a", 0)
+	os.WriteFile(filepath.Join(dir, caKeyName+nextSuffix), []byte("junk"), 0600)  //nolint:errcheck
+	os.WriteFile(filepath.Join(dir, caCertName+nextSuffix), []byte("junk"), 0600) //nolint:errcheck
+	m2, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m2.Authorize(iss.Cert); err != nil {
+		t.Errorf("old CA must be intact: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, caKeyName+nextSuffix)); err == nil {
+		t.Error("staged files not cleaned up")
+	}
+}
+
+func TestRecover_MismatchedStagedCertIsReported(t *testing.T) {
+	m, dir := newManager(t)
+	if err := m.EnsureCA(); err != nil {
+		t.Fatal(err)
+	}
+	other, _ := newManager(t)
+	other.EnsureCA()                                                             //nolint:errcheck
+	os.WriteFile(filepath.Join(dir, caCertName+nextSuffix), other.CAPEM(), 0644) //nolint:errcheck
+	if _, err := New(dir); err == nil {
+		t.Fatal("a staged certificate for another key must not be installed")
+	}
+}
+
+func TestIssue_SaveFailureRollsBack(t *testing.T) {
+	m, _ := newManager(t)
+	m.Issue("a", 0) //nolint:errcheck
+	failRenameTo(t, clientsName)
+	if _, err := m.Issue("b", 0); err == nil {
+		t.Fatal("issue must fail when the registry cannot be saved")
+	}
+	if got := m.Clients(); len(got) != 1 {
+		t.Errorf("failed issue left %d clients in memory", len(got))
+	}
+}
+
+func TestRevoke_SaveFailureRollsBack(t *testing.T) {
+	m, _ := newManager(t)
+	iss, _ := m.Issue("a", 0)
+	failRenameTo(t, clientsName)
+	if _, err := m.Revoke(iss.Client.ID); err == nil {
+		t.Fatal("revoke must fail when the registry cannot be saved")
+	}
+	if _, err := m.Authorize(iss.Cert); err != nil {
+		t.Errorf("in-memory state changed despite the failed save: %v", err)
+	}
+}
+
+func TestRotateCA_RegistryFailureStillRefusesOldCerts(t *testing.T) {
+	m, _ := newManager(t)
+	iss, _ := m.Issue("a", 0)
+	failRenameTo(t, clientsName)
+	if err := m.RotateCA(); err == nil {
+		t.Fatal("the registry failure must be reported")
+	}
+	if _, err := m.Authorize(iss.Cert); err == nil {
+		t.Fatal("old certificate accepted after rotation")
+	}
+}
+
+func TestOnChange_FiresOnRevokeAndRotate(t *testing.T) {
+	m, _ := newManager(t)
+	iss, _ := m.Issue("a", 0)
+	n := 0
+	m.OnChange(func() { n++ })
+	m.Revoke(iss.Client.ID) //nolint:errcheck
+	if n != 1 {
+		t.Errorf("after revoke: %d", n)
+	}
+	m.Revoke(iss.Client.ID) //nolint:errcheck
+	if n != 1 {
+		t.Errorf("re-revoking must not notify: %d", n)
+	}
+	m.RotateCA() //nolint:errcheck
+	if n != 2 {
+		t.Errorf("after rotate: %d", n)
+	}
+}
+
+func TestIssue_NameRules(t *testing.T) {
+	m, _ := newManager(t)
+	for _, bad := range []string{"bad\x01name", "line\nbreak", "cr\rlf", "tab\tname", "del\x7f", string([]byte{0xff, 0xfe})} {
+		if _, err := m.Issue(bad, 0); !errors.As(err, new(InvalidError)) {
+			t.Errorf("Issue(%q) = %v, want InvalidError", bad, err)
+		}
+	}
+	// 64 characters is fine even when they take more than 64 bytes.
+	if _, err := m.Issue(strings.Repeat("é", 64), 0); err != nil {
+		t.Errorf("64 two-byte characters: %v", err)
+	}
+	if _, err := m.Issue(strings.Repeat("é", 65), 0); err == nil {
+		t.Error("65 characters accepted")
+	}
+	if _, err := m.Issue("Alice's laptop (2026)", 0); err != nil {
+		t.Errorf("ordinary name: %v", err)
+	}
+}
+
+func TestWriteAtomic_IgnoresStaleTempAndSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "ca.key")
+	// A leftover world-readable temp file and a planted symlink at the old
+	// fixed temp name must not influence the result.
+	os.WriteFile(target+".tmp", []byte("stale"), 0644) //nolint:errcheck
+	outside := filepath.Join(t.TempDir(), "outside")
+	os.WriteFile(outside, []byte("untouched"), 0644) //nolint:errcheck
+	os.Remove(target + ".tmp")
+	os.Symlink(outside, target+".tmp") //nolint:errcheck
+
+	if err := writeAtomic(target, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(target)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.Mode().Perm() != 0600 {
+		t.Errorf("target mode %v err %v", fi.Mode(), err)
+	}
+	if data, _ := os.ReadFile(outside); string(data) != "untouched" {
+		t.Error("write followed a symlink")
+	}
+}
+
+func TestEnsureDir_TightensExistingDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "mtls")
+	os.MkdirAll(dir, 0755) //nolint:errcheck
+	m, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.EnsureCA(); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(dir); fi.Mode().Perm() != 0700 {
+		t.Errorf("dir mode %v, want 0700", fi.Mode().Perm())
 	}
 }

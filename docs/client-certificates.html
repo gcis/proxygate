@@ -92,7 +92,7 @@
                             <li><strong>Each certificate opens only the sites you choose.</strong> You can also choose "every protected site", which includes sites you protect later. A certificate for <code>casa.example.com</code> does not open <code>admin.example.com</code>.</li>
                             <li><strong>A site asks for a certificate only once it is protected</strong>, meaning its route is set to <em>Required</em>, or the default is set to require certificates everywhere. Unprotected sites never prompt.</li>
                             <li><strong>Protection can cover part of a site.</strong> A route for <code>app.example.com/admin</code> can require a certificate while <code>app.example.com/</code> stays public.</li>
-                            <li><strong>ProxyGate runs its own certificate authority (CA)</strong> in <code>data/mtls/</code>. It is created the first time you issue a certificate. It can only sign client certificates and cannot vouch for any website, so devices can trust it safely.</li>
+                            <li><strong>ProxyGate runs its own certificate authority (CA)</strong> in <code>data/mtls/</code>. It is created the first time you issue a certificate. It is name-constrained so it cannot vouch for websites or email addresses, which is what makes installing it on your devices reasonable. Its private key, <code>data/mtls/ca.key</code>, still deserves the same care as a password.</li>
                         </ul>
                     </div>
                 </div>
@@ -271,7 +271,7 @@
                         <span class="endpoint-desc">replaces every certificate</span>
                     </div>
                     <div class="endpoint-details">
-                        <p><strong>Rotate CA</strong> creates a new CA and revokes every certificate issued so far. Use it if <code>data/mtls/ca.key</code> may have leaked.</p>
+                        <p><strong>Rotate CA</strong> creates a new CA and revokes every certificate issued so far. Use it if <code>data/mtls/ca.key</code> may have leaked. Rotating does not reach your devices: remove the old <em>ProxyGate access</em> profiles from Macs, iPhones and iPads (System Settings → Device Management, or Settings → General → VPN &amp; Device Management on iOS), then install the new ones.</p>
                         <p>Also use it if the Certificate Authority panel says the CA <em>was created by an earlier version and is not restricted</em>. Such a CA is left out of the Mac and iPhone profile, so those devices show the certificate as untrusted and browsers may not offer it. After rotating, issue and install new certificates for your devices.</p>
                     </div>
                 </div>
@@ -371,7 +371,7 @@ jq -r .key_pem  issued.json &gt; ci-runner.key &amp;&amp; chmod 600 ci-runner.ke
                     </div>
                     <div class="endpoint-details">
                         <ul>
-                            <li><strong>400 Bad Request - malformed path</strong>: the URL contains <code>..</code>, <code>//</code>, a backslash, or an encoded dot or slash. ProxyGate refuses these on every route so that a request can't be matched as one path and served as another.</li>
+                            <li><strong>400 Bad Request - malformed path</strong>: the URL contains <code>..</code>, <code>//</code>, a backslash, or an encoded dot or slash, on a domain that mixes protected and other routes. There a request could be matched as one route and served as another, so these are refused. Domains with a single route, or without client certificates, are not affected.</li>
                             <li><strong>421 Misdirected Request</strong>: the browser reused a connection opened for another of your sites. Browsers retry automatically; if you see it in a script, open a new connection per host.</li>
                             <li><strong>Handshake fails with a certificate error</strong>: the certificate was issued by a different CA, for example another ProxyGate install or a CA since rotated.</li>
                         </ul>

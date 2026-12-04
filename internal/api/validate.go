@@ -95,7 +95,9 @@ func normalizePathPrefix(raw string) (string, error) {
 	if len(p) > 256 {
 		return "", fmt.Errorf("path_prefix is too long")
 	}
-	return p, nil
+	// "/admin/" would leave the bare "/admin" outside the route (and outside
+	// any client-certificate requirement on it); "/" is the same as no prefix.
+	return strings.TrimRight(p, "/"), nil
 }
 
 // parseNetwork accepts CIDR notation or a bare IP, mirroring NetworkWhitelist.

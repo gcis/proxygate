@@ -39,6 +39,12 @@ type Engine struct {
 	clientAuth  ClientAuthority
 	mtlsGlobal  config.MTLSConfig
 	mtlsDomains map[string]bool
+	// hardenedDomains have at least one route requiring a client
+	// certificate and more than one route, so a request could be matched as
+	// one route and served by the backend as another. Only there are
+	// ambiguous paths refused and protected prefixes matched protectively;
+	// other domains are proxied exactly as before.
+	hardenedDomains map[string]bool
 
 	// live tracks in-flight requests (including upgraded WebSocket
 	// connections) admitted with a client certificate, so they can be cut
@@ -143,9 +149,17 @@ func (e *Engine) loadRoutes(cfg *config.Config) {
 
 	e.mtlsGlobal = cfg.MTLS
 	e.mtlsDomains = make(map[string]bool)
+	perDomain := make(map[string]int)
 	for _, route := range newRoutes {
+		perDomain[route.Domain]++
 		if route.MTLSRequired(cfg.MTLS) {
 			e.mtlsDomains[route.Domain] = true
+		}
+	}
+	e.hardenedDomains = make(map[string]bool)
+	for d := range e.mtlsDomains {
+		if perDomain[d] > 1 {
+			e.hardenedDomains[d] = true
 		}
 	}
 
@@ -225,6 +239,62 @@ func prefixMatches(path, prefix string) bool {
 	return c == '/' || c == ';'
 }
 
+// protectiveRoute returns the route whose protection must apply to path.
+// Backends disagree about what a path means: Tomcat and Spring drop
+// ";params" from every segment, Rails serves "/admin.json" as "/admin", IIS
+// strips trailing dots and spaces. If any such reading puts the request
+// under a protected prefix that the literal match missed, that protected
+// route is used (fail closed); otherwise chosen is returned unchanged.
+// Called with e.mu held.
+func (e *Engine) protectiveRoute(host, path string, chosen *config.ProxyRoute, global config.MTLSConfig) *config.ProxyRoute {
+	var best *config.ProxyRoute
+	for _, r := range e.routes {
+		if r.Domain != host || r.PathPrefix == "" || !r.MTLSRequired(global) {
+			continue
+		}
+		if couldReach(path, r.PathPrefix) && (best == nil || len(r.PathPrefix) > len(best.PathPrefix)) {
+			best = r
+		}
+	}
+	if best == nil || best == chosen {
+		return chosen
+	}
+	if chosen == nil || !chosen.MTLSRequired(global) || len(best.PathPrefix) >= len(chosen.PathPrefix) {
+		return best
+	}
+	return chosen
+}
+
+// couldReach reports whether some backend could read path as being under
+// prefix: segments are compared case-insensitively after dropping
+// ";params", trailing dots and spaces, and empty segments, and a segment
+// with a format suffix ("admin.json") counts as the bare name.
+func couldReach(path, prefix string) bool {
+	norm := func(p string) []string {
+		var out []string
+		for _, seg := range strings.Split(strings.ToLower(p), "/") {
+			if i := strings.IndexByte(seg, ';'); i >= 0 {
+				seg = seg[:i]
+			}
+			seg = strings.TrimRight(seg, ". \t")
+			if seg != "" {
+				out = append(out, seg)
+			}
+		}
+		return out
+	}
+	want, got := norm(prefix), norm(path)
+	if len(want) == 0 || len(got) < len(want) {
+		return false
+	}
+	for i, w := range want {
+		if got[i] != w && !strings.HasPrefix(got[i], w+".") {
+			return false
+		}
+	}
+	return true
+}
+
 // unsafePathReason returns why a request path is refused, or "" if it is
 // acceptable. Backends normalise dot-segments, duplicate slashes, encoded
 // separators and backslashes differently from ProxyGate's prefix matching;
@@ -270,16 +340,27 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		host = r.Host
 	}
 
-	if reason := unsafePathReason(r.URL); reason != "" {
+	e.mu.RLock()
+	hardened := e.hardenedDomains[host]
+	mtlsGlobal := e.mtlsGlobal
+	var route *config.ProxyRoute
+	reason := ""
+	if hardened {
+		reason = unsafePathReason(r.URL)
+	}
+	if reason == "" {
+		route = e.matchRoute(host, r.URL.Path)
+		if hardened {
+			route = e.protectiveRoute(host, r.URL.Path, route, mtlsGlobal)
+		}
+	}
+	e.mu.RUnlock()
+
+	if reason != "" {
 		e.logger.Warn("refused request path", "host", host, "path", r.URL.EscapedPath(), "remote", r.RemoteAddr, "reason", reason)
 		http.Error(w, "400 Bad Request - malformed path", http.StatusBadRequest)
 		return
 	}
-
-	e.mu.RLock()
-	route := e.matchRoute(host, r.URL.Path)
-	mtlsGlobal := e.mtlsGlobal
-	e.mu.RUnlock()
 
 	if route == nil {
 		e.logger.Warn("no route found", "host", host, "path", r.URL.Path, "remote", r.RemoteAddr)
@@ -303,7 +384,21 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "421 Misdirected Request", http.StatusMisdirectedRequest)
 			return
 		}
+		// Register the request as live before checking the certificate, so
+		// a revocation or access change landing in between still finds and
+		// cuts it.
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		var lc *liveClient
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			lc = &liveClient{routeID: route.ID, cert: r.TLS.PeerCertificates[0], cancel: cancel}
+			e.trackLive(lc)
+			defer e.untrackLive(lc)
+		}
 		id, err := e.authorizeClient(r, route)
+		if err == nil && ctx.Err() != nil {
+			err = fmt.Errorf("authorization withdrawn while the request was being admitted")
+		}
 		if err != nil {
 			// The reason goes to the log only: it would tell an unauthenticated
 			// visitor whether a certificate is revoked, unknown, etc.
@@ -313,14 +408,6 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		client = &id
-
-		ctx, cancel := context.WithCancel(r.Context())
-		lc := &liveClient{routeID: route.ID, cert: r.TLS.PeerCertificates[0], cancel: cancel}
-		e.trackLive(lc)
-		defer func() {
-			e.untrackLive(lc)
-			cancel()
-		}()
 		r = r.WithContext(ctx)
 		w = &hijackTracker{ResponseWriter: w, lc: lc}
 	}
@@ -551,7 +638,7 @@ func (t *hijackTracker) Unwrap() http.ResponseWriter { return t.ResponseWriter }
 
 func (t *hijackTracker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	c, rw, err := http.NewResponseController(t.ResponseWriter).Hijack()
-	if err == nil {
+	if err == nil && t.lc != nil {
 		t.lc.addConn(c)
 	}
 	return c, rw, err

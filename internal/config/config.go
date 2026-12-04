@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -89,6 +90,39 @@ func NormalizeMTLSMode(raw string, route bool) (mode string, known bool) {
 		}
 	}
 	return MTLSRequire, false
+}
+
+// unknownMTLSKeys reports misspelled mTLS keys (e.g. "mtls_mode" on a route
+// or at the top level). They are otherwise ignored silently, so the route
+// would stay public; the next save also drops them.
+func unknownMTLSKeys(data []byte) []string {
+	var raw struct {
+		Top    map[string]json.RawMessage
+		Routes []map[string]json.RawMessage `json:"routes"`
+	}
+	if json.Unmarshal(data, &raw.Top) != nil {
+		return nil
+	}
+	_ = json.Unmarshal(data, &raw)
+	var warnings []string
+	suspicious := func(k string) bool {
+		n := strings.ToLower(strings.ReplaceAll(k, "-", "_"))
+		return strings.Contains(n, "mtls") || strings.Contains(n, "client_cert")
+	}
+	for k := range raw.Top {
+		if k != "mtls" && suspicious(k) {
+			warnings = append(warnings, fmt.Sprintf("unknown setting %q is ignored (did you mean \"mtls\": {\"mode\": ...}?)", k))
+		}
+	}
+	for i, r := range raw.Routes {
+		for k := range r {
+			if k != "mtls" && suspicious(k) {
+				warnings = append(warnings, fmt.Sprintf("route %d: unknown setting %q is ignored, so this route does not require a client certificate (did you mean \"mtls\": \"require\"?)", i+1, k))
+			}
+		}
+	}
+	sort.Strings(warnings)
+	return warnings
 }
 
 // normalizeMTLS canonicalises every mTLS value in cfg and returns a warning
@@ -217,7 +251,7 @@ func (m *Manager) load() error {
 	// In memory, sensitive fields are always plaintext. Encrypted fields are
 	// decrypted here; plaintext ones are encrypted on disk by the save below.
 	m.decryptLoaded(cfg)
-	m.warnings = normalizeMTLS(cfg)
+	m.warnings = append(unknownMTLSKeys(data), normalizeMTLS(cfg)...)
 	migrate := m.secretsErr == nil && cfg.Security.EncryptSecretsEnabled() && hasSensitivePlaintextFields(cfg)
 
 	m.config = cfg

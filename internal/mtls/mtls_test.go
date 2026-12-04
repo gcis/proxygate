@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -653,5 +654,94 @@ func TestAppleProfile(t *testing.T) {
 	}
 	if strings.Contains(string(profile), "correct horse battery") {
 		t.Error("password must not be in the profile")
+	}
+}
+
+// The default .p12 must use a real MAC iteration count: the library's legacy
+// default of 1 made chosen passwords cheap to brute-force.
+func TestPKCS12_CompatibleUsesMACIterations(t *testing.T) {
+	m, _ := newManager(t)
+	iss, _ := m.Issue("a", 0, Access{All: true})
+	data, err := m.PKCS12(iss, "a-long-chosen-password", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pfx struct {
+		Version  int
+		AuthSafe asn1.RawValue
+		MacData  struct {
+			Mac        asn1.RawValue
+			MacSalt    []byte
+			Iterations int `asn1:"optional,default:1"`
+		}
+	}
+	if _, err := asn1.Unmarshal(data, &pfx); err != nil {
+		t.Fatal(err)
+	}
+	if pfx.MacData.Iterations < 2048 {
+		t.Errorf("MAC iterations = %d, want >= 2048", pfx.MacData.Iterations)
+	}
+}
+
+func TestIsRestricted_RequiresEveryConstraint(t *testing.T) {
+	m, _ := newManager(t)
+	m.EnsureCA() //nolint:errcheck
+	m.mu.RLock()
+	good := *m.caCert
+	m.mu.RUnlock()
+	if !isRestricted(&good) {
+		t.Fatal("a CA from generateCA must be restricted")
+	}
+	noEmail := good
+	noEmail.PermittedEmailAddresses = nil
+	noURI := good
+	noURI.PermittedURIDomains = []string{"example.com"}
+	partialIP := good
+	partialIP.ExcludedIPRanges = []*net.IPNet{{IP: net.ParseIP("10.0.0.0"), Mask: net.CIDRMask(8, 32)}, {IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}}
+	for name, c := range map[string]x509.Certificate{"no email constraint": noEmail, "real URI domain": noURI, "only some IPs excluded": partialIP} {
+		c := c
+		if isRestricted(&c) {
+			t.Errorf("%s: reported as restricted", name)
+		}
+	}
+}
+
+func TestPruneRoutesAndReferencedBy(t *testing.T) {
+	m, dir := newManager(t)
+	a, _ := m.Issue("a", 0, Access{Routes: []string{"r1", "gone"}})
+	m.Issue("b", 0, Access{All: true}) //nolint:errcheck
+	if got := m.ReferencedBy("gone"); len(got) != 1 || got[0] != "a" {
+		t.Errorf("ReferencedBy = %v", got)
+	}
+	if err := m.PruneRoutes(map[string]bool{"r1": true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.ReferencedBy("gone"); len(got) != 0 {
+		t.Errorf("after prune: %v", got)
+	}
+	m2, _ := New(dir)
+	c, _ := m2.Client(a.Client.ID)
+	if len(c.Routes) != 1 || c.Routes[0] != "r1" {
+		t.Errorf("prune not persisted: %v", c.Routes)
+	}
+}
+
+func TestAppleProfile_DescribesCAOnlyWhenIncluded(t *testing.T) {
+	m, _ := newManager(t)
+	iss, _ := m.Issue("a", 0, Access{All: true})
+	p12, _ := m.PKCS12(iss, "correct horse battery", false)
+	profile, _ := m.AppleProfile(iss, p12)
+	if !strings.Contains(string(profile), "name-constrained") {
+		t.Error("profile with the CA must say so")
+	}
+	// Simulate a CA from an earlier version (unrestricted).
+	m.mu.Lock()
+	old := *m.caCert
+	old.PermittedDNSDomains = nil
+	m.caCert = &old
+	m.mu.Unlock()
+	profile, _ = m.AppleProfile(iss, p12)
+	if strings.Contains(string(profile), "com.apple.security.root") || strings.Contains(string(profile), "name-constrained") {
+		t.Error("an unrestricted CA must be neither included nor described")
 	}
 }

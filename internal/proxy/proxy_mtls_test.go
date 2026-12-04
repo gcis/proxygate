@@ -636,25 +636,57 @@ func TestMTLS_NoAuthorityFailsClosed(t *testing.T) {
 	}
 }
 
-func TestPathChecks_ApplyToEveryRoute(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(backendHandler))
-	defer backend.Close()
-	engine, _ := newTestEngine(t, []config.ProxyRoute{
-		{Domain: "plain.test", TargetHost: "127.0.0.1", TargetPort: backendPort(t, backend), Enabled: true},
+// Path hardening applies only where it is needed: domains mixing a
+// protected route with other routes. Elsewhere encoded slashes that apps
+// such as GitLab, the Docker registry or RabbitMQ use must keep working.
+func TestPathChecks_OnlyOnMixedProtectedDomains(t *testing.T) {
+	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
+		return []config.ProxyRoute{
+			tlsRoute("open", "open.test", "", cf, kf, bport, ""),                     // no mTLS
+			tlsRoute("secure", "secure.test", "", cf, kf, bport, config.MTLSRequire), // single protected route
+		}
 	})
-	for target, want := range map[string]int{
-		"/ok/path":     http.StatusOK,
-		"/a/../b":      http.StatusBadRequest,
-		"/a//b":        http.StatusBadRequest,
-		"/a/%2e%2e/b":  http.StatusBadRequest,
-		"/file.tar.gz": http.StatusOK,
-		"/..hidden":    http.StatusOK, // not a dot-segment
+	cert, _ := h.ca.Issue("a", 0, mtls.Access{All: true})
+	pair := tlsPair(t, cert)
+	for _, target := range []string{"/api/v4/projects/group%2Fproject", "/v2/library%2Fnginx/manifests/latest", "/api/queues/%2F/q", "/a//b"} {
+		if code, body := h.raw("open.test", target, nil); code != http.StatusOK {
+			t.Errorf("open.test%s: %d %q (domain without mTLS must be untouched)", target, code, body)
+		}
+		if code, body := h.raw("secure.test", target, &pair); code != http.StatusOK {
+			t.Errorf("secure.test%s: %d %q (single-route domain must be untouched)", target, code, body)
+		}
+	}
+}
+
+// Regression for the second audit: path variants that some backends map
+// onto a protected prefix must get that prefix's certificate check.
+func TestMTLS_PathVariantsGetProtectedRoute(t *testing.T) {
+	h := newMTLSHarness(t, func(cf, kf string, bport int) []config.ProxyRoute {
+		return []config.ProxyRoute{
+			tlsRoute("site", "secure.test", "", cf, kf, bport, ""),
+			tlsRoute("admin", "secure.test", "/admin", cf, kf, bport, config.MTLSRequire),
+			tlsRoute("apiadmin", "secure.test", "/api/admin", cf, kf, bport, config.MTLSRequire),
+		}
+	})
+	for _, target := range []string{
+		"/api;x/admin/users", // Tomcat/Spring drop ;params from every segment
+		"/api;/admin",
+		"/;x/admin/secret",
+		"/%3B/admin/secret",
+		"/admin.json", // Rails format suffix
+		"/api/admin.json/x",
+		"/admin./secret",   // IIS strips trailing dots
+		"/admin%20/secret", // ...and spaces
+		"/Admin.JSON",
 	} {
-		req := httptest.NewRequest(http.MethodGet, "http://plain.test"+target, nil)
-		w := httptest.NewRecorder()
-		engine.ServeHTTP(w, req)
-		if w.Code != want {
-			t.Errorf("%s: %d, want %d", target, w.Code, want)
+		if code, body := h.raw("secure.test", target, nil); code != http.StatusForbidden {
+			t.Errorf("%s: %d %q, want 403 from the protected route", target, code, body)
+		}
+	}
+	// Ordinary public paths stay public.
+	for _, target := range []string{"/", "/administrator", "/admin-panel", "/api/administer", "/static/admin.css"} {
+		if code, body := h.raw("secure.test", target, nil); code != http.StatusOK {
+			t.Errorf("%s: %d %q, want 200 (public)", target, code, body)
 		}
 	}
 }

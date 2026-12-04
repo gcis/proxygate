@@ -14,6 +14,7 @@ import (
 	"github.com/gcis/proxygate/internal/api"
 	"github.com/gcis/proxygate/internal/config"
 	"github.com/gcis/proxygate/internal/godaddy"
+	"github.com/gcis/proxygate/internal/mtls"
 	"github.com/gcis/proxygate/internal/proxy"
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
 )
@@ -437,5 +438,63 @@ func TestMTLS_IssueReturnsAppleProfileAndCompatibleP12(t *testing.T) {
 	mp12, _ := base64.StdEncoding.DecodeString(modern["p12"].(string))
 	if _, _, _, err := pkcs12.DecodeChain(mp12, modern["password"].(string)); err != nil {
 		t.Fatalf("modern p12: %v", err)
+	}
+}
+
+func TestMTLS_RouteIDStillReferencedCannotBeReused(t *testing.T) {
+	srv, cfgMgr, _ := mtlsServer(t, nil)
+	mtlsRoute(t, srv, "r1", "one.example.com", "require")
+	issue(t, srv, `{"name":"a","routes":["r1"]}`)
+	// A deletion that could not update the certificates (the delete handler
+	// normally removes the ID from them): remove the route from config only.
+	if err := cfgMgr.RemoveRoute("r1"); err != nil {
+		t.Fatal(err)
+	}
+	w := doReq(srv, http.MethodPost, "/api/routes", strings.NewReader(`{"id":"r1","domain":"new.example.com","target_host":"127.0.0.1","target_port":3000}`))
+	if w.Code != http.StatusConflict {
+		t.Errorf("reusing an id a certificate still lists: %d %s, want 409", w.Code, w.Body)
+	}
+	// After a normal delete the id is free again.
+	mtlsRoute(t, srv, "r2", "two.example.com", "require")
+	issue(t, srv, `{"name":"b","routes":["r2"]}`)
+	if w := doReq(srv, http.MethodDelete, "/api/routes/r2", nil); w.Code != http.StatusOK {
+		t.Fatal(w.Code)
+	}
+	if w := doReq(srv, http.MethodPost, "/api/routes", strings.NewReader(`{"id":"r2","domain":"three.example.com","target_host":"127.0.0.1","target_port":3000}`)); w.Code != http.StatusCreated {
+		t.Errorf("id after a normal delete: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestMTLS_StaleRouteGrantsPrunedAtStartup(t *testing.T) {
+	srv, cfgMgr, dir := mtlsServer(t, nil)
+	mtlsRoute(t, srv, "r1", "one.example.com", "require")
+	mtlsRoute(t, srv, "keep", "keep.example.com", "require")
+	issue(t, srv, `{"name":"a","routes":["r1","keep"]}`)
+	cfgMgr.RemoveRoute("r1") //nolint:errcheck
+	// Restart: a new server on the same data directory.
+	cfg2, err := config.NewManager(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	acmeClient, _ := acme.NewClient("t@example.com", filepath.Join(dir, "certs"), "https://acme-staging-v02.api.letsencrypt.org/directory", hSilentLogger())
+	api.NewServer(cfg2, proxy.NewEngine(cfg2, hSilentLogger()), acmeClient, godaddy.NewClient("", "", "https://api.godaddy.com", hSilentLogger()), nil, hSilentLogger())
+	m, err := mtls.New(filepath.Join(dir, "mtls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := m.Clients()[0]
+	if len(c.Routes) != 1 || c.Routes[0] != "keep" {
+		t.Errorf("routes after restart = %v, want [keep]", c.Routes)
+	}
+}
+
+func TestRoutePrefixTrailingSlashNormalised(t *testing.T) {
+	srv, cfgMgr := serverSetup(t, nil)
+	w := doReq(srv, http.MethodPost, "/api/routes", strings.NewReader(`{"id":"p","domain":"app.example.com","path_prefix":"/admin/","target_host":"127.0.0.1","target_port":3000}`))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if r := cfgMgr.GetRoute("p"); r.PathPrefix != "/admin" {
+		t.Errorf("prefix = %q, want /admin", r.PathPrefix)
 	}
 }

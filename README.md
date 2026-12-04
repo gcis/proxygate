@@ -20,7 +20,7 @@ Full docs: <https://gcis.github.io/proxygate/>
 - **Certificates handled for you** — Let's Encrypt via the DNS-01 challenge: the TXT record is published through the GoDaddy API, so Let's Encrypt never has to connect to the machine
 - **Routes, certificates and DNS in one UI** — add a route, request a certificate (the challenge TXT record is published for you), and create A/CNAME records without leaving the page
 - **Automatic renewal** — a daily check renews certificates with 30 days or fewer left and hot-reloads them without a restart (renewal needs GoDaddy credentials)
-- **Domain and path routing** — longest path prefix wins, matched on whole path segments and ignoring case (`/api` covers `/api/x` and `/API`, not `/apiv2`); malformed paths (`..`, `//`, encoded slashes or dots) are refused with 400; WebSocket and server-sent events pass through; route changes apply live
+- **Domain and path routing** — longest path prefix wins, matched on whole path segments and ignoring case (`/api` covers `/api/x` and `/API`, not `/apiv2`); on domains mixing protected and other routes, ambiguous paths (`..`, `//`, encoded slashes or dots) are refused and path variants are checked against protected prefixes; WebSocket and server-sent events pass through; route changes apply live
 - **Client certificates (mTLS)** — require a client certificate globally or per route (even per path prefix), issue certificates from the UI as a password-protected `.p12` for browsers and phones, restrict a route to specific clients, revoke instantly (open WebSocket and streaming connections are cut too); the backend receives the client identity in `X-Client-Cert-*` headers
 - **Small footprint** — one ~3.5 MB download, no Docker or database, one JSON config; about 14 MB of RAM with six routes on a small ARM edge device, with a small CPU footprint; starts in about 10 ms; binds ports 80/443 without root
 - **Locked-down admin** — password with a one-time setup code and `proxygate passwd` recovery, API tokens for scripts, localhost-only by default, network allowlist, GoDaddy credentials encrypted at rest by default
@@ -141,7 +141,7 @@ A client certificate works like a key for one device or person, and **each certi
 
 The route editor shows which certificates open that site and offers **Issue a certificate for this site**.
 
-The ProxyGate CA is restricted: it can only sign client certificates and is name-constrained so it cannot vouch for any website. That is why the profile can safely install it as trusted. A CA created by an earlier version is not restricted; the Client Certs page says so and suggests rotating it.
+The ProxyGate CA is restricted: it is created for client certificates only and is name-constrained so it cannot vouch for websites or email addresses, which is why the profile installs it on your devices. Keep `data/mtls/ca.key` safe all the same, and remove old profiles from devices after rotating the CA. A CA created by an earlier version is not restricted; the Client Certs page says so and suggests rotating it.
 
 Routes must be served over HTTPS for client certificates to work; a route that requires one without TLS refuses every request.
 

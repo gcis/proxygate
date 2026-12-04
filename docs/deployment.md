@@ -357,7 +357,7 @@ Everything about client certificates lives in `data/mtls/` next to the config:
 The directory is kept at mode 0700. Client private keys are never stored.
 
 - **Back up `data/mtls/` with the rest of `data/`.** Losing `ca.key` means every device needs a new certificate. Losing `clients.json` makes ProxyGate refuse every certificate (it fails closed) until you issue new ones.
-- **If `ca.key` may have leaked,** use *Rotate CA* on the Client Certs page. It replaces the CA and revokes every certificate.
+- **If `ca.key` may have leaked,** use *Rotate CA* on the Client Certs page. It replaces the CA and revokes every certificate. Then remove the old *ProxyGate access* profiles from devices: they keep the old CA installed until removed.
 - **Upgrading an install that already has a client CA:** CAs created before per-certificate access are not *restricted* (limited to client certificates and name-constrained), so the Mac and iPhone profile leaves them out, and Safari may then not offer the certificate. The Client Certs page flags this; rotate the CA once, then reissue certificates. Certificates issued before the upgrade keep opening every protected site until you change them with *Edit sites*.
 - **Rolling back** to a version without client certificates: older versions ignore `data/mtls/` and the `mtls` settings in the config, so routes that required a certificate become **public** again. Turn those routes off, or keep them unreachable, before rolling back.
 - **Unrecognised `mtls` values** in a hand-edited config (for example `"required"`) are treated as `"require"` and logged at startup, so a typo never leaves a route open.
@@ -386,4 +386,4 @@ Setting up devices and troubleshooting: see the [client certificates guide](http
 | Two-factor login, audit log | ❌ | On the roadmap in the security guide |
 | Automatic certificate renewal | ✅ | Daily check; renews 30 days before expiry with hot-reload |
 | Client certificates (mTLS) | ✅ | Built-in restricted CA; per-certificate site access; revocation cuts live connections. Back up `data/mtls/` |
-| Malformed-path protection | ✅ | `..`, `//`, encoded separators refused with 400 on every route |
+| Path-confusion protection | ✅ | On domains mixing protected and other routes: ambiguous paths refused (400) and path variants checked against protected prefixes |

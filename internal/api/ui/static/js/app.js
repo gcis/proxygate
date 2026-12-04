@@ -1161,7 +1161,7 @@ function renderCA() {
             el(
                 'p',
                 { className: 'help-text' },
-                'This CA can only sign client certificates and cannot vouch for any website, so devices can trust it safely. The Mac and iPhone profile installs it so browsers offer the certificate.',
+                'This CA is name-constrained so it cannot vouch for websites or email addresses, which is what matters for trusting it on a device. The Mac and iPhone profile installs it so browsers offer the certificate.',
             ),
         );
     } else {
@@ -1246,7 +1246,7 @@ async function saveMTLSConfig() {
 async function rotateCA() {
     const ok = await askConfirm(
         'Rotate Certificate Authority',
-        'A new CA replaces the current one. Every certificate issued so far stops working immediately, including open connections, and has to be reissued and installed again. Continue?',
+        'A new CA replaces the current one. Every certificate issued so far stops working immediately, including open connections, and has to be reissued and installed again. Also remove the old "ProxyGate access" profiles from Macs, iPhones and iPads: rotating does not remove the old CA from devices. Continue?',
         'Rotate CA',
     );
     if (!ok) return;
@@ -1385,7 +1385,7 @@ const PLATFORM_HELP = {
     mac: [
         'Download the .mobileconfig file and double-click it.',
         'Open System Settings → General → Device Management (on older macOS: Privacy & Security → Profiles), select "ProxyGate access", click Install and enter the password above.',
-        'It installs the certificate and the ProxyGate CA. The CA can only vouch for client certificates, not websites, so trusting it is safe. Safari and Chrome then offer the certificate.',
+        'It installs the certificate and the ProxyGate CA. The CA is name-constrained so it cannot vouch for websites or email addresses. Safari and Chrome then offer the certificate. Remove the profile when the device no longer needs access, and after the CA is rotated.',
         'Keychain Access may still show the certificate as "not verified" or "untrusted" if the CA is left out (see Certificate Authority below). That is cosmetic; what matters is that the browser offers it.',
         'The first time a site asks, macOS may ask for your Mac login password so Safari can use the key. Click "Always Allow", not "Allow". If it keeps asking: Keychain Access → login → My Certificates → expand the certificate → double-click its private key → Access Control → "Allow all applications to access this item" → Save Changes.',
     ],
@@ -2146,8 +2146,12 @@ async function copyFromElement(targetId) {
             ta.value = text;
             document.body.appendChild(ta);
             ta.select();
-            const ok = document.execCommand('copy');
-            ta.remove();
+            let ok = false;
+            try {
+                ok = document.execCommand('copy');
+            } finally {
+                ta.remove(); // never leave the password in the page
+            }
             if (!ok) throw new Error('copy refused');
         }
         showToast('Copied to clipboard', 'success');

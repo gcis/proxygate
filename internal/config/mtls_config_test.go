@@ -78,3 +78,20 @@ func TestRouteCollision_PrefixIgnoresCase(t *testing.T) {
 		t.Errorf("prefixes differing only in case must collide (the proxy matches them case-insensitively): %v", err)
 	}
 }
+
+func TestLoad_WarnsAboutMisspelledMTLSKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	data := `{"mtls_mode":"require","routes":[
+		{"id":"a","domain":"a.example.com","target_host":"127.0.0.1","target_port":1,"enabled":true,"mtls_mode":"require"},
+		{"id":"b","domain":"b.example.com","target_host":"127.0.0.1","target_port":1,"enabled":true,"mtls":"require"}
+	]}`
+	os.WriteFile(path, []byte(data), 0600) //nolint:errcheck
+	m, err := NewManager(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := m.Warnings()
+	if len(w) != 2 {
+		t.Fatalf("want warnings for the top-level and route keys, got %v", w)
+	}
+}

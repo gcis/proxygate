@@ -24,6 +24,7 @@ const minP12Password = 12
 // main does, before the proxy starts) or, failing that, loads one from
 // data/mtls and installs it, so the two always share a single manager.
 func (s *Server) initMTLS() {
+	defer s.pruneCertificateRoutes()
 	if s.engine != nil {
 		if m, ok := s.engine.ClientAuth().(*mtls.Manager); ok && m != nil {
 			s.mtls = m
@@ -38,6 +39,21 @@ func (s *Server) initMTLS() {
 	s.mtls = m
 	if s.engine != nil {
 		s.engine.SetClientAuth(m)
+	}
+}
+
+// pruneCertificateRoutes drops route IDs that no longer exist from
+// certificates' access lists, in case a deletion could not update them.
+func (s *Server) pruneCertificateRoutes() {
+	if s.mtls == nil || s.mtls.LoadError() != nil {
+		return
+	}
+	valid := map[string]bool{}
+	for _, r := range s.configMgr.Get().Routes {
+		valid[r.ID] = true
+	}
+	if err := s.mtls.PruneRoutes(valid); err != nil {
+		s.logger.Warn("could not remove unknown routes from client certificate access", "error", err)
 	}
 }
 

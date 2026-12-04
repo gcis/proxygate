@@ -564,6 +564,12 @@ func (s *Server) handleCreateRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		route.ID = *in.ID
+		// Certificates may still list this ID from an earlier route with it;
+		// reusing it would silently open the new route to them.
+		if names := s.mtls.ReferencedBy(route.ID); len(names) > 0 {
+			jsonError(w, http.StatusConflict, fmt.Sprintf("id %q is still listed by client certificates (%s); choose another id", route.ID, strings.Join(names, ", ")))
+			return
+		}
 	}
 	if err := s.applyRoute(in)(&route); err != nil {
 		writeUpdateError(w, err)

@@ -150,8 +150,10 @@ type CAInfo struct {
 	NotBefore   time.Time `json:"not_before"`
 	NotAfter    time.Time `json:"not_after"`
 	// Restricted is true when the CA can only issue client certificates and
-	// is name-constrained so it cannot vouch for any website. Only then is
-	// it safe for devices to trust it (as the Apple profile does).
+	// is name-constrained so it cannot vouch for websites or email addresses.
+	// Only then does the Apple profile install it as trusted. (macOS ignores
+	// the CA's EKU for some policies, e.g. 802.1X and IPsec with CN-only
+	// certificates, so ca.key must still be guarded.)
 	Restricted bool `json:"restricted"`
 }
 
@@ -519,18 +521,35 @@ func (m *Manager) CAInfo() *CAInfo {
 // isRestricted reports whether ca carries the client-only, name-constrained
 // limits set by generateCA (CAs from earlier versions do not).
 func isRestricted(ca *x509.Certificate) bool {
-	if !ca.PermittedDNSDomainsCritical || len(ca.PermittedDNSDomains) == 0 || len(ca.ExcludedIPRanges) < 2 {
+	if !ca.PermittedDNSDomainsCritical || len(ca.ExtKeyUsage) != 1 || ca.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth {
 		return false
 	}
-	if len(ca.ExtKeyUsage) != 1 || ca.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth {
-		return false
-	}
-	for _, d := range ca.PermittedDNSDomains {
-		if !strings.HasSuffix(d, ".invalid") {
+	underInvalid := func(names []string) bool {
+		if len(names) == 0 {
 			return false
 		}
+		for _, n := range names {
+			if !strings.HasSuffix(n, ".invalid") {
+				return false
+			}
+		}
+		return true
 	}
-	return true
+	if !underInvalid(ca.PermittedDNSDomains) || !underInvalid(ca.PermittedEmailAddresses) || !underInvalid(ca.PermittedURIDomains) {
+		return false
+	}
+	// Every IPv4 and IPv6 address must be excluded.
+	all4, all6 := false, false
+	for _, n := range ca.ExcludedIPRanges {
+		ones, bits := n.Mask.Size()
+		if ones == 0 && bits == 32 {
+			all4 = true
+		}
+		if ones == 0 && bits == 128 {
+			all6 = true
+		}
+	}
+	return all4 && all6
 }
 
 // CAPEM returns the CA certificate in PEM form, or nil.
@@ -668,7 +687,10 @@ func (m *Manager) PKCS12(iss *Issued, password string, modern bool) ([]byte, err
 	m.mu.RLock()
 	ca := m.caCert
 	m.mu.RUnlock()
-	enc := pkcs12.LegacyDES
+	// 2048 MAC iterations instead of the library's legacy default of 1, which
+	// made chosen passwords cheap to brute-force offline. Key stores accept
+	// this (OpenSSL exports the same).
+	enc := pkcs12.LegacyDES.WithIterations(2048)
 	if modern {
 		enc = pkcs12.Modern2023
 	}
@@ -784,7 +806,8 @@ func (m *Manager) AppleProfile(iss *Issued, p12 []byte) ([]byte, error) {
 			</data>
 		</dict>
 `, base, uuid(), esc(iss.Client.Name), esc(iss.Client.Name), b64(p12))
-	if ca != nil && isRestricted(ca) {
+	includeCA := ca != nil && isRestricted(ca)
+	if includeCA {
 		fmt.Fprintf(&payloads, `		<dict>
 			<key>PayloadType</key><string>com.apple.security.root</string>
 			<key>PayloadVersion</key><integer>1</integer>
@@ -807,7 +830,7 @@ func (m *Manager) AppleProfile(iss *Issued, p12 []byte) ([]byte, error) {
 	<array>
 %s	</array>
 	<key>PayloadDisplayName</key><string>ProxyGate access: %s</string>
-	<key>PayloadDescription</key><string>Installs the client certificate "%s" so this device can open sites protected by ProxyGate. The ProxyGate CA it includes can only vouch for client certificates, not websites.</string>
+	<key>PayloadDescription</key><string>Installs the client certificate "%s" so this device can open sites protected by ProxyGate.%s</string>
 	<key>PayloadIdentifier</key><string>%s</string>
 	<key>PayloadOrganization</key><string>ProxyGate</string>
 	<key>PayloadType</key><string>Configuration</string>
@@ -816,7 +839,7 @@ func (m *Manager) AppleProfile(iss *Issued, p12 []byte) ([]byte, error) {
 	<key>PayloadRemovalDisallowed</key><false/>
 </dict>
 </plist>
-`, payloads.String(), esc(iss.Client.Name), esc(iss.Client.Name), base, uuid())
+`, payloads.String(), esc(iss.Client.Name), esc(iss.Client.Name), caNote(includeCA), base, uuid())
 	return []byte(profile), nil
 }
 
@@ -1049,6 +1072,64 @@ func syncDir(dir string) error {
 	defer func() { _ = d.Close() }()
 	_ = d.Sync()
 	return nil
+}
+
+func caNote(included bool) string {
+	if !included {
+		return ""
+	}
+	return " It also installs the ProxyGate CA, which is name-constrained so it cannot vouch for websites or email addresses. Remove this profile when you no longer use the certificate or after the CA is rotated."
+}
+
+// PruneRoutes removes route IDs that are not in valid from every
+// certificate's access list (e.g. routes deleted while the CA state could
+// not be saved, or a restored backup), so a future route reusing an old ID
+// is never opened by certificates granted the old one.
+func (m *Manager) PruneRoutes(valid map[string]bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.loadErr != nil {
+		return ErrUnavailable
+	}
+	prev := make([]Client, len(m.clients))
+	copy(prev, m.clients)
+	changed := false
+	for i := range m.clients {
+		var keep []string
+		for _, r := range m.clients[i].Routes {
+			if valid[r] {
+				keep = append(keep, r)
+			} else {
+				changed = true
+			}
+		}
+		m.clients[i].Routes = keep
+	}
+	if !changed {
+		return nil
+	}
+	if err := m.saveClientsLocked(); err != nil {
+		m.clients = prev
+		return err
+	}
+	return nil
+}
+
+// ReferencedBy returns the names of certificates (revoked ones included)
+// whose access list names routeID.
+func (m *Manager) ReferencedBy(routeID string) []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var names []string
+	for _, c := range m.clients {
+		for _, r := range c.Routes {
+			if r == routeID {
+				names = append(names, c.Name)
+				break
+			}
+		}
+	}
+	return names
 }
 
 func xmlEscape(b *strings.Builder, v string) error {
